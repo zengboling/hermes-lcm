@@ -413,6 +413,7 @@ class CompactionMixin:
                  focus_topic: Optional[str] = None,
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
+        self._last_compression_made_progress = False
         try:
             self._compress_boundary_marker = None
             result = self._compress_impl(
@@ -422,6 +423,9 @@ class CompactionMixin:
                 force=force,
             )
             self._remember_compress_boundary(messages, result)
+            # Hermes verifies the next provider prompt after it commits this change.
+            # Include cleanup and overflow recovery, which need no new summary node.
+            self._last_compression_made_progress = result != messages
             return result
         except BaseException:
             self._last_compression_status = "error"
