@@ -40,6 +40,9 @@ def test_native_save_verifies_intended_protected_archive(opened_chat, monkeypatc
             engine.should_compress_preflight(history[:2 * turn - 1])
             engine.ingest(history[:2 * turn])
         generation = _host_attempt(engine, monkeypatch)
+        # A redaction-only replay diff below the threshold is cleanup-only (#641);
+        # put the live prompt over the threshold so this save path still summarizes.
+        engine.threshold_tokens = 1
         assert engine.should_compress_preflight(history[:-1])
         active = _run_compaction(engine, history[:-1], generation)
         active.append(history[-1])
