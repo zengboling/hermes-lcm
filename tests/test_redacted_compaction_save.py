@@ -66,3 +66,49 @@ def test_native_save_verifies_intended_protected_archive(opened_chat, monkeypatc
     assert _close_without_rewriting(opened_chat, active) == (
         (False, "raw", "not_verified") if changed else (True, "complete", "already_complete")
     )
+
+
+def test_below_threshold_redaction_adopts_without_summary_and_keeps_rows(opened_chat, monkeypatch, canary):
+    """#641 path: a redaction-only replay diff below the threshold is adopted
+    deterministically - no leaf summary, every send stored once, no plaintext."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+    from copy import deepcopy
+
+    from tests.test_inplace_compaction_save import tokens
+
+    engine, db = opened_chat
+    engine._config.sensitive_patterns_enabled = True
+    engine._config.sensitive_patterns = ["password_assignment"]
+    history = _messages(False)
+    prefix = f"password = {canary}\nArchive ledger phrase\n"
+    history[0]["content"] = prefix + _text("Archive padding")[:237 - len(prefix)] + "  "
+
+    def run():
+        for turn in range(1, 4):
+            engine.should_compress_preflight(history[:2 * turn - 1])
+            engine.ingest(history[:2 * turn])
+        generation = _host_attempt(engine, monkeypatch)
+        assert engine.threshold_tokens > tokens.count_messages_tokens(history[:-1])
+        assert engine.should_compress_preflight(history[:-1]) is True
+        assert engine._preflight_cleanup_only_no_summary is True
+
+        def worker():
+            token = generation.set(1)
+            try:
+                return engine.compress(deepcopy(history[:-1]),
+                                       current_tokens=tokens.count_messages_tokens(history[:-1]))
+            finally:
+                generation.reset(token)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(copy_context().run, worker).result(timeout=10)
+
+    active = Context().run(run)
+    assert engine.last_compression_status == "sanitized"
+    assert len(active) == len(history) - 1
+    rows, leaves, _ = _read_back(db)
+    assert not leaves
+    assert len(rows) == len(history) - 1
+    assert not any(canary in (row["content"] or "") for row in rows)
+    assert not any(canary in json.dumps(msg) for msg in active)

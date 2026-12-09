@@ -636,3 +636,107 @@ def test_replay_cleanup_above_threshold_still_summarizes(make_engine, monkeypatc
     )
     assert engine._dag.get_session_node_count(engine._session_id) == 1
     assert engine.last_compression_status == "compacted"
+
+
+def test_unconsumed_cleanup_only_flag_does_not_downgrade_later_compress(
+    make_engine,
+    monkeypatch,
+):
+    """The no-summary handoff belongs to the preflight input that armed it.
+
+    If the host skips compress() after preflight (gate, lease, stale snapshot),
+    a later compress() for a different list or an explicit force must still be
+    allowed to summarize instead of silently degrading to sanitize-only.
+    """
+    engine = make_engine(fresh_tail_count=2, leaf_chunk_tokens=1)
+    engine.threshold_tokens = 100_000
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request with eligible raw backlog"},
+        {"role": "assistant", "content": "old answer with eligible raw backlog"},
+        *tool_pair("stale-flag-call", "stale flag durable payload " * 100),
+    ]
+    summaries = {"n": 0}
+
+    def summarize(**_kwargs):
+        summaries["n"] += 1
+        return ("old work summary\nExpand for details about: old work", 1)
+
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarize)
+
+    assert engine.should_compress_preflight(messages) is True
+    assert engine._preflight_cleanup_only_no_summary is True
+
+    engine.threshold_tokens = 1
+    engine.compress(messages, current_tokens=20_000, force=True)
+
+    assert engine._preflight_cleanup_only_no_summary is False
+    assert engine._preflight_cleanup_only_fingerprint is None
+    assert engine.last_compression_status == "compacted"
+    assert summaries["n"] >= 1
+
+
+def test_cleanup_only_flag_ignored_for_different_compress_input(make_engine, monkeypatch):
+    engine = make_engine(fresh_tail_count=2, leaf_chunk_tokens=1)
+    engine.threshold_tokens = 100_000
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request with eligible raw backlog"},
+        {"role": "assistant", "content": "old answer with eligible raw backlog"},
+        *tool_pair("mismatch-call", "mismatch durable payload " * 100),
+    ]
+    monkeypatch.setattr(
+        lcm_engine,
+        "summarize_with_escalation",
+        lambda **_kwargs: ("old work summary\nExpand for details about: old work", 1),
+    )
+
+    assert engine.should_compress_preflight(messages) is True
+    assert engine._preflight_cleanup_only_no_summary is True
+
+    later = [*messages, {"role": "user", "content": "a later turn the preflight never saw"}]
+    engine.compress(later, current_tokens=20_000)
+
+    assert engine._preflight_cleanup_only_no_summary is False
+    assert engine.last_compression_status != "sanitized"
+
+
+def test_replay_cleanup_with_unset_threshold_does_not_summarize(make_engine, monkeypatch):
+    """threshold_tokens <= 0 must not reopen the #641 summary path."""
+    engine = make_engine(fresh_tail_count=2, leaf_chunk_tokens=1)
+    engine.threshold_tokens = 0
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "old request with eligible raw backlog"},
+        {"role": "assistant", "content": "old answer with eligible raw backlog"},
+        *tool_pair("unset-threshold-call", "unset threshold durable payload " * 100),
+    ]
+
+    def fail_if_summarized(**_kwargs):
+        raise AssertionError("unset threshold replay cleanup must not summarize")
+
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", fail_if_summarized)
+
+    assert engine.should_compress_preflight(messages) is True
+    assert engine._preflight_cleanup_only_no_summary is True
+    engine.compress(messages, current_tokens=1_000)
+
+    assert engine._dag.get_session_node_count(engine._session_id) == 0
+    assert engine.last_compression_status == "sanitized"
+
+
+def test_noncleanup_replay_diff_with_unset_threshold_stays_noop(make_engine, monkeypatch):
+    engine = make_engine(fresh_tail_count=2, leaf_chunk_tokens=1)
+    engine.threshold_tokens = 0
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": "original old request with eligible raw backlog"},
+        {"role": "assistant", "content": "old answer with eligible raw backlog"},
+        {"role": "user", "content": "latest request"},
+    ]
+    replay_messages = [dict(m) for m in messages]
+    replay_messages[1]["content"] = "normalized old request with eligible raw backlog"
+    monkeypatch.setattr(engine, "_ingest_messages", lambda _messages: replay_messages)
+
+    assert engine.should_compress_preflight(messages) is False
+    assert engine.last_compression_status == "noop"

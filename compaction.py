@@ -87,6 +87,7 @@ class CompactionMixin:
 
     def _should_compress_preflight(self, messages):
         self._preflight_cleanup_only_no_summary = False
+        self._preflight_cleanup_only_fingerprint = None
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
             self._remember_lcm_bypass_message_prefix(self._bypass_lcm_session_id(), messages)
@@ -153,8 +154,10 @@ class CompactionMixin:
             # to make the replay differ, and the host turns any request from here
             # into a full leaf pass. Compare the live list, not the replay - a
             # filtered replay can be far smaller than the prompt it stands for.
+            # An unset threshold (<= 0) never licenses threshold work on the
+            # no-diff path either, so treat it as "below" here too.
             below_threshold = (
-                0 < self.threshold_tokens and rough < self.threshold_tokens
+                self.threshold_tokens <= 0 or rough < self.threshold_tokens
             )
             if cleanup_requested:
                 if not force_overflow_requested and (
@@ -162,6 +165,12 @@ class CompactionMixin:
                     or self._compression_boundary_cooldown_active()
                 ):
                     self._preflight_cleanup_only_no_summary = True
+                    # Bind the one-shot downgrade to this exact input so a host
+                    # that skips compress() (gate, lease, stale snapshot) cannot
+                    # leave it armed for an unrelated later compress().
+                    self._preflight_cleanup_only_fingerprint = (
+                        compress_boundary_fingerprint(messages)
+                    )
                 return self._mark_preflight_compression_requested()
             if force_overflow_requested:
                 return self._mark_preflight_compression_requested()
@@ -516,10 +525,20 @@ class CompactionMixin:
         # A preflight cleanup request that must not summarize (below the
         # compaction threshold, or during a boundary cooldown) adopts the
         # durable replay view through the deterministic sanitize path.
+        # Honor it only for the input preflight inspected, and never for an
+        # explicit force (manual /compress) or an emergency overflow pass.
+        armed_fingerprint = self._preflight_cleanup_only_fingerprint
         cleanup_only_no_summary = bool(
-            self._preflight_cleanup_only_no_summary and not force_overflow
+            self._preflight_cleanup_only_no_summary
+            and not force_overflow
+            and not force
+            and (
+                armed_fingerprint is None
+                or armed_fingerprint == compress_boundary_fingerprint(messages)
+            )
         )
         self._preflight_cleanup_only_no_summary = False
+        self._preflight_cleanup_only_fingerprint = None
         if cleanup_only_no_summary:
             sanitized_messages = self._sanitize_active_context_messages(
                 working_messages,
