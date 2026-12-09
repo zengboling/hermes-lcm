@@ -29,6 +29,7 @@ from .db_bootstrap import (
     is_migration_step_complete,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
+    release_startup_fts_scans,
     run_versioned_migrations,
 )
 from .config import LCMConfig
@@ -404,6 +405,7 @@ class MessageStore:
         self._ensure_time_contract_columns()
         self._ensure_reasoning_column()
         self._conn.commit()
+        release_startup_fts_scans()
 
     def _ensure_source_column(self) -> None:
         columns = {
