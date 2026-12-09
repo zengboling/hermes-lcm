@@ -670,35 +670,84 @@ def test_unconsumed_cleanup_only_flag_does_not_downgrade_later_compress(
     engine.threshold_tokens = 1
     engine.compress(messages, current_tokens=20_000, force=True)
 
-    assert engine._preflight_cleanup_only_no_summary is False
-    assert engine._preflight_cleanup_only_fingerprint is None
     assert engine.last_compression_status == "compacted"
     assert summaries["n"] >= 1
+    assert engine._preflight_cleanup_only_no_summary is False
 
 
-def test_cleanup_only_flag_ignored_for_different_compress_input(make_engine, monkeypatch):
-    engine = make_engine(fresh_tail_count=2, leaf_chunk_tokens=1)
-    engine.threshold_tokens = 100_000
-    messages = [
+def _cleanup_backlog_messages(tag):
+    return [
         {"role": "system", "content": "system"},
         {"role": "user", "content": "old request with eligible raw backlog"},
         {"role": "assistant", "content": "old answer with eligible raw backlog"},
-        *tool_pair("mismatch-call", "mismatch durable payload " * 100),
+        *tool_pair(f"{tag}-call", f"{tag} durable payload " * 100),
     ]
-    monkeypatch.setattr(
-        lcm_engine,
-        "summarize_with_escalation",
-        lambda **_kwargs: ("old work summary\nExpand for details about: old work", 1),
-    )
+
+
+def _count_summaries(monkeypatch):
+    summaries = {"n": 0}
+
+    def summarize(**_kwargs):
+        summaries["n"] += 1
+        return ("old work summary\nExpand for details about: old work", 1)
+
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", summarize)
+    return summaries
+
+
+def test_unconsumed_cleanup_only_flag_ignored_for_other_host_trigger(make_engine, monkeypatch):
+    """A flag left armed by a skipped engine_preflight pass must not downgrade a
+    later host attempt started by another trigger (e.g. provider overflow
+    recovery, which calls compress() with force=False on the same list)."""
+    engine = make_engine(fresh_tail_count=2, leaf_chunk_tokens=1)
+    engine.threshold_tokens = 100_000
+    messages = _cleanup_backlog_messages("other-trigger")
+    summaries = _count_summaries(monkeypatch)
 
     assert engine.should_compress_preflight(messages) is True
     assert engine._preflight_cleanup_only_no_summary is True
 
-    later = [*messages, {"role": "user", "content": "a later turn the preflight never saw"}]
-    engine.compress(later, current_tokens=20_000)
+    engine._compression_telemetry_seed = {"trigger_source": "overflow", "attempt_id": "a2"}
+    engine.compress(messages, current_tokens=20_000)
 
+    assert engine.last_compression_status == "compacted"
+    assert summaries["n"] >= 1
     assert engine._preflight_cleanup_only_no_summary is False
-    assert engine.last_compression_status != "sanitized"
+
+
+def test_engine_preflight_attempt_with_adopted_durable_rows_stays_no_summary(
+    make_engine,
+    monkeypatch,
+):
+    """Rotation-mode hosts may hand compress() a longer durable snapshot (rows a
+    concurrent writer committed before the lease, private host keys dropped).
+    The engine_preflight attempt must still adopt without summarizing (#641)."""
+    engine = make_engine(fresh_tail_count=2, leaf_chunk_tokens=1)
+    engine.threshold_tokens = 100_000
+    messages = [
+        {**msg, "_db_persisted": True, "message_uid": f"uid-{i}"}
+        for i, msg in enumerate(_cleanup_backlog_messages("adopted"))
+    ]
+
+    def fail_if_summarized(**_kwargs):
+        raise AssertionError("engine_preflight adoption below threshold must not summarize")
+
+    monkeypatch.setattr(lcm_engine, "summarize_with_escalation", fail_if_summarized)
+
+    assert engine.should_compress_preflight(messages) is True
+    assert engine._preflight_cleanup_only_no_summary is True
+
+    adopted = [
+        {k: v for k, v in msg.items() if not k.startswith("_") and k != "message_uid"}
+        for msg in messages
+    ]
+    adopted.append({"role": "user", "content": "row committed by another writer"})
+    engine._compression_telemetry_seed = {"trigger_source": "engine_preflight", "attempt_id": "a1"}
+    engine.compress(adopted, current_tokens=0)
+
+    assert engine.last_compression_status == "sanitized"
+    assert engine._dag.get_session_node_count(engine._session_id) == 0
+    assert engine._preflight_cleanup_only_no_summary is False
 
 
 def test_replay_cleanup_with_unset_threshold_does_not_summarize(make_engine, monkeypatch):

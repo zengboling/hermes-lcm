@@ -87,7 +87,6 @@ class CompactionMixin:
 
     def _should_compress_preflight(self, messages):
         self._preflight_cleanup_only_no_summary = False
-        self._preflight_cleanup_only_fingerprint = None
         self._maybe_reclassify_late_auxiliary_before_compaction_write()
         if self._bypasses_lcm_context_management():
             self._remember_lcm_bypass_message_prefix(self._bypass_lcm_session_id(), messages)
@@ -165,12 +164,6 @@ class CompactionMixin:
                     or self._compression_boundary_cooldown_active()
                 ):
                     self._preflight_cleanup_only_no_summary = True
-                    # Bind the one-shot downgrade to this exact input so a host
-                    # that skips compress() (gate, lease, stale snapshot) cannot
-                    # leave it armed for an unrelated later compress().
-                    self._preflight_cleanup_only_fingerprint = (
-                        compress_boundary_fingerprint(messages)
-                    )
                 return self._mark_preflight_compression_requested()
             if force_overflow_requested:
                 return self._mark_preflight_compression_requested()
@@ -404,6 +397,17 @@ class CompactionMixin:
             used += msg_tokens
         return selected
 
+    def _compress_attempt_is_engine_preflight(self) -> bool:
+        """True unless the host stamped this attempt with a non-preflight trigger.
+
+        Hosts without attempt telemetry (and direct callers) leave the seed
+        unset; they keep the pre-existing one-shot handoff behavior.
+        """
+        seed = getattr(self, "_compression_telemetry_seed", None)
+        if not isinstance(seed, dict):
+            return True
+        return seed.get("trigger_source") == "engine_preflight"
+
     def compress(self, messages: List[Dict[str, Any]],
                  current_tokens: int = None,
                  focus_topic: Optional[str] = None,
@@ -525,20 +529,22 @@ class CompactionMixin:
         # A preflight cleanup request that must not summarize (below the
         # compaction threshold, or during a boundary cooldown) adopts the
         # durable replay view through the deterministic sanitize path.
-        # Honor it only for the input preflight inspected, and never for an
-        # explicit force (manual /compress) or an emergency overflow pass.
-        armed_fingerprint = self._preflight_cleanup_only_fingerprint
+        # Honor it only for the compress() attempt that preflight requested:
+        # never for an explicit force (manual /compress), an emergency overflow
+        # pass, or a host attempt started by another trigger. The host stamps
+        # every dispatched attempt with its trigger before calling compress(),
+        # so a flag left armed by a skipped engine_preflight pass (gate, lease,
+        # stale snapshot) cannot downgrade a later overflow/manual/threshold
+        # attempt. Binding to the trigger rather than the exact input keeps the
+        # rotation-mode durable adoption (input grows by the rows another
+        # writer committed before the lease) on the no-summary path.
         cleanup_only_no_summary = bool(
             self._preflight_cleanup_only_no_summary
             and not force_overflow
             and not force
-            and (
-                armed_fingerprint is None
-                or armed_fingerprint == compress_boundary_fingerprint(messages)
-            )
+            and self._compress_attempt_is_engine_preflight()
         )
         self._preflight_cleanup_only_no_summary = False
-        self._preflight_cleanup_only_fingerprint = None
         if cleanup_only_no_summary:
             sanitized_messages = self._sanitize_active_context_messages(
                 working_messages,

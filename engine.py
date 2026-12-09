@@ -838,9 +838,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # cleanup without running summary work (below the compaction threshold,
         # or during a boundary cooldown).
         self._preflight_cleanup_only_no_summary = False
-        # Digest of the preflight input that armed the flag above; compress()
-        # honors the flag only for that same input.
-        self._preflight_cleanup_only_fingerprint: Optional[str] = None
         # Temporary source window used only while compress() assembles context.
         # _assemble_context also serves tests and recovery paths directly, so
         # keep anchoring opt-in rather than changing its public behavior.
