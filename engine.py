@@ -5484,9 +5484,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
         restored_prefix = None
         # Set only when this pass's existing-session reconciliation could not
-        # prove where the replay ends and fell back to re-persisting the whole
-        # incoming list ("persisted ambiguous delta"). Normal appends never
-        # consult the store-side dedupe below.
+        # prove where the replay ends and fell back to re-persisting the
+        # incoming list: "persisted ambiguous delta" (cursor 0) or "skipped
+        # scaffold-only prefix" (cursor past leading summary scaffolding only).
+        # Normal appends never consult the store-side dedupe below.
         replay_dedupe_armed = False
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
@@ -5511,10 +5512,16 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
                                    if restored_prefix is None else len(restored_prefix.text))
             self._ingest_cursor_needs_reconcile = False
-            replay_dedupe_armed = (
-                restored_prefix is None
-                and self._ingest_cursor == 0
-                and self._last_ingest_reconciliation.get("action") == "persisted batch"
+            replay_dedupe_armed = restored_prefix is None and (
+                # Nothing proven: the whole incoming list is about to be written.
+                (
+                    self._ingest_cursor == 0
+                    and self._last_ingest_reconciliation.get("action") == "persisted batch"
+                )
+                # Only leading compaction scaffolding was skipped (a summary row
+                # replayed in front of the fresh tail); the tail itself was not
+                # matched, so everything after the scaffold is written again.
+                or self._last_ingest_reconciliation.get("reason") == "skipped scaffold-only prefix"
             )
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:

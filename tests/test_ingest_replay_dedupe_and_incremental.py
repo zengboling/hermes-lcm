@@ -183,6 +183,37 @@ class TestAmbiguousReplayDedupe:
         assert len(_rows(engine)) == 2 * len(original)  # nothing is lost when dedupe cannot run
         engine.shutdown()
 
+    def test_rebind_behind_compaction_summary_scaffold_appends_only_new_rows(self, tmp_path):
+        """After a rotation compaction the replay starts with a summary row.
+
+        Reconciliation skips that scaffold row ("skipped scaffold-only prefix")
+        but, when the tail behind it cannot be proven, writes every following
+        row again.
+        """
+        db = tmp_path / "lcm.db"
+        scaffold = {
+            "role": "user",
+            "content": "[Recent Summary (d0, node 1)]\nearlier work summarised\n"
+                       "[Expand for details: earlier work]",
+        }
+        original = [scaffold] + _transcript(20, image_turn=6)[1:]
+        engine = _engine(db)
+        engine._ingest_messages(original)
+        durable = len(_rows(engine))
+
+        engine = _restart(engine, db)
+        replay = _flatten_image_turn(original, 1 + 6 * 4 - 1 + 1)
+        replay += [{"role": "user", "content": "after the summary"}]
+        engine.ingest(replay)
+
+        assert engine._last_ingest_reconciliation["reason"] in {
+            "skipped scaffold-only prefix", "persisted ambiguous delta",
+        }
+        contents = [r["content"] for r in _rows(engine)]
+        assert contents[-1] == "after the summary"
+        assert len(contents) <= durable + 2  # new question (+ at most the re-rendered image turn)
+        engine.shutdown()
+
     def test_dedupe_is_scoped_to_the_session(self, tmp_path):
         db = tmp_path / "lcm.db"
         other = _engine(db, session="other-session", conversation="other-conversation")
