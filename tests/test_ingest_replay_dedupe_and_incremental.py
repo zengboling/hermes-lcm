@@ -167,6 +167,21 @@ class TestAmbiguousReplayDedupe:
         assert rows[-1]["content"] == "legitimate standalone delta"
         engine.shutdown()
 
+    def test_short_ambiguous_repeat_of_stored_rows_is_still_stored(self, tmp_path):
+        """A short ambiguous batch repeating stored rows is a deliberate repeat, not a replay."""
+        from hermes_lcm.engine import _REPLAY_DEDUPE_MIN_BATCH
+
+        db = tmp_path / "lcm.db"
+        original = _transcript(20)
+        engine = _engine(db)
+        engine._ingest_messages(original)
+        engine = _restart(engine, db)
+        repeat = [dict(m) for m in original[1:1 + _REPLAY_DEDUPE_MIN_BATCH - 1]]
+        engine._ingest_messages(repeat)
+        assert engine._last_ingest_reconciliation["reason"] == "persisted ambiguous delta"
+        assert len(_rows(engine)) == len(original) + len(repeat)
+        engine.shutdown()
+
     def test_dedupe_store_read_failure_falls_back_to_full_persist(self, tmp_path, monkeypatch):
         db = tmp_path / "lcm.db"
         original = _transcript(20, image_turn=4)

@@ -591,6 +591,11 @@ _SESSION_END_BUSY_TIMEOUT_MS = 50
 # In-turn incremental ingest (pre_api_request) must never stall a model call
 # behind another writer; a skipped write is retried on the next request.
 _INCREMENTAL_INGEST_BUSY_TIMEOUT_MS = 50
+# The ambiguous-replay dedupe only acts on batches at least this long. Shorter
+# ambiguous batches keep the lossless-first contract (a deliberate repeat of the
+# last turn(s) is stored). Every whole-transcript re-persist observed in
+# production replayed >= 36 rows.
+_REPLAY_DEDUPE_MIN_BATCH = 8
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 _TOTAL_COMPACTIONS_SCOPE = "current_conversation"
 
@@ -5971,6 +5976,13 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             logger.warning("LCM replay dedupe skipped (store read failed): %s", exc)
             return rows
         if not stored:
+            return rows
+        if len(rows) < _REPLAY_DEDUPE_MIN_BATCH:
+            # A short ambiguous batch is indistinguishable from a deliberate
+            # repeat of the last turn(s) (a resent message, a retried tool
+            # call); the reconciliation contract stores it. The duplication
+            # this guard exists for is a whole transcript re-sent after a
+            # re-bind, which is never this small.
             return rows
         keyed: list[tuple[tuple[str, str, str, str], tuple[int, Dict[str, Any]]]] = []
         batch_counts: Counter = Counter()
