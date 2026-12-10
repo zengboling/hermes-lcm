@@ -588,6 +588,9 @@ class _RollupMaintenanceScheduler:
 _ROLLUP_MAINTENANCE_SCHEDULER = _RollupMaintenanceScheduler()
 
 _SESSION_END_BUSY_TIMEOUT_MS = 50
+# In-turn incremental ingest (pre_api_request) must never stall a model call
+# behind another writer; a skipped write is retried on the next request.
+_INCREMENTAL_INGEST_BUSY_TIMEOUT_MS = 50
 _CODEX_GPT55_COMPACTION_THRESHOLD = 0.85
 _TOTAL_COMPACTIONS_SCOPE = "current_conversation"
 
@@ -1896,6 +1899,31 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 )
             except Exception as e:
                 self._record_ingest_failure("per-turn ingest()", e)
+
+    def ingest_incremental(self, messages: List[Dict[str, Any]]) -> bool:
+        """Best-effort in-turn ingest called before each model request.
+
+        Same cursor-based append as :meth:`ingest`, with two differences that
+        keep it off the request's critical path: it never waits on a busy
+        SQLite writer (a locked store is skipped; the next request or the
+        turn-end ingest retries), and it skips nothing but the store write on
+        failure. Returns True when the store accepted the call.
+        """
+        if not self._session_id or not messages:
+            return False
+        if self._bypasses_lcm_context_management() or self._session_ignored or self._session_stateless:
+            return False
+        if self._ingest_cursor >= len(messages) and not self._ingest_cursor_needs_reconcile:
+            return True
+        conn = getattr(self._store, "_conn", None)
+        failures_before = self._ingest_failure_count
+        try:
+            with _temporary_sqlite_busy_timeout([conn], _INCREMENTAL_INGEST_BUSY_TIMEOUT_MS):
+                self.ingest(messages)
+        except sqlite3.OperationalError as exc:
+            logger.debug("LCM in-turn ingest skipped (store busy): %s", exc)
+            return False
+        return self._ingest_failure_count == failures_before
 
     def _is_retry_worthy_leaf_summary_error(self, exc: Exception) -> bool:
         if isinstance(exc, TimeoutError):

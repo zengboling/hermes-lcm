@@ -9,6 +9,7 @@ Based on the LCM paper by Ehrlich & Blackman (Voltropy PBC, Feb 2026).
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -86,6 +87,34 @@ def _ensure_engine_bound_to_session(
             platform=platform,
             conversation_id=conversation_id or None,
         )
+
+
+# Turns that may persist in-turn rows, keyed by session id -> turn id. Filled by
+# pre_llm_call, which the host only invokes for turns that persist (never for
+# detached forks such as background review that reuse the parent session id).
+_PERSISTING_TURNS: dict[str, str] = {}
+_PERSISTING_TURNS_LOCK = threading.Lock()
+_PERSISTING_TURNS_MAX = 4096
+
+
+def _note_persisting_turn(session_id: str, turn_id: object) -> None:
+    session_id = str(session_id or "")
+    turn_id = str(turn_id or "")
+    if not session_id or not turn_id:
+        return
+    with _PERSISTING_TURNS_LOCK:
+        _PERSISTING_TURNS.pop(session_id, None)
+        _PERSISTING_TURNS[session_id] = turn_id
+        while len(_PERSISTING_TURNS) > _PERSISTING_TURNS_MAX:
+            _PERSISTING_TURNS.pop(next(iter(_PERSISTING_TURNS)))
+
+
+def _turn_is_persisting(session_id: str, turn_id: object) -> bool:
+    turn_id = str(turn_id or "")
+    if not turn_id:
+        return False
+    with _PERSISTING_TURNS_LOCK:
+        return _PERSISTING_TURNS.get(str(session_id or "")) == turn_id
 
 
 def _hook_question_date(payload: dict) -> object:
@@ -461,6 +490,7 @@ def register(ctx):
                 )
                 if active_engine is None or getattr(active_engine, "name", None) != "lcm":
                     return None
+                _note_persisting_turn(session_id, payload.get("turn_id"))
                 return _pre_llm_context(active_engine, recall_policy, payload)
 
             register_hook("pre_llm_call", _on_pre_llm_call)
@@ -468,6 +498,49 @@ def register(ctx):
             logger.warning(
                 "LCM recall-policy hook registration did not complete; "
                 "tool schemas remain available: %s",
+                exc,
+            )
+
+        # Incremental durability inside a long turn. The per-turn ingest below
+        # (post_llm_call) only fires after a turn's tool loop completes. A
+        # Kanban task is usually ONE turn with tens to hundreds of tool calls;
+        # when the dispatcher times it out (SIGTERM, then SIGKILL) or its worker
+        # dies, nothing of the run ever reaches the store. pre_api_request fires
+        # before every model call with the live message list, so ingest it then.
+        # The ingest cursor makes each call append only the rows added since the
+        # previous call. Only turns whose pre_llm_call ran for this session are
+        # eligible: the host skips pre_llm_call for detached forks
+        # (background review shares the parent's session_id but must never
+        # write into it), so a fork's requests are ignored here.
+        try:
+            def _on_pre_api_request(**payload):
+                session_id = str(payload.get("session_id") or "")
+                if not session_id or not _turn_is_persisting(session_id, payload.get("turn_id")):
+                    return None
+                history = payload.get("conversation_history")
+                if not isinstance(history, list) or not history:
+                    return None
+                active_engine = resolve_active_lcm_engine(session_id=session_id)
+                if (
+                    active_engine is None
+                    or getattr(active_engine, "name", None) != "lcm"
+                    or _engine_bound_session_id(active_engine) != session_id
+                ):
+                    return None
+                ingest_incremental = getattr(active_engine, "ingest_incremental", None)
+                if not callable(ingest_incremental):
+                    return None
+                try:
+                    ingest_incremental(history)
+                except Exception as exc:
+                    logger.debug("LCM pre_api_request ingest error: %s", exc)
+                return None
+
+            register_hook("pre_api_request", _on_pre_api_request)
+        except Exception as exc:
+            logger.info(
+                "LCM in-turn incremental ingest unavailable on this Hermes host; "
+                "rows persist at turn end only: %s",
                 exc,
             )
 

@@ -1,4 +1,4 @@
-"""Regression tests for ingest gaps.
+"""Regression tests for two ingest gaps.
 
 1. Restart reconciliation that cannot prove where a replay ends falls back to
    re-persisting the whole incoming list ("persisted ambiguous delta"). One
@@ -8,6 +8,13 @@
 2. A turn's rows reached the store only after its tool loop completed, so a
    Kanban task killed mid-turn left nothing in LCM.
 """
+
+import importlib.util
+import sys
+import types
+from pathlib import Path
+
+import pytest
 
 from hermes_lcm.config import LCMConfig
 from hermes_lcm.engine import LCMEngine
@@ -191,3 +198,106 @@ class TestAmbiguousReplayDedupe:
         rows = _rows(engine)
         assert len(rows) == 2 + len(shared)
         engine.shutdown()
+
+
+def _load_plugin(module_name):
+    repo_root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location(
+        module_name, str(repo_root / "__init__.py"), submodule_search_locations=[str(repo_root)],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def plugin(tmp_path, monkeypatch):
+    module = _load_plugin("hermes_lcm_incremental_ingest_test")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(tmp_path / "lcm.db"))
+    monkeypatch.setenv("LCM_EMBEDDINGS_ENABLED", "false")
+    hooks = {}
+
+    class _Ctx:
+        engine = None
+
+        def register_context_engine(self, engine):
+            self.engine = engine
+
+        def register_hook(self, name, callback):
+            hooks.setdefault(name, []).append(callback)
+
+    ctx = _Ctx()
+    module.register(ctx)
+    yield types.SimpleNamespace(module=module, ctx=ctx, hooks=hooks)
+    if ctx.engine is not None:
+        ctx.engine.shutdown()
+
+
+class TestInTurnIncrementalIngest:
+    def test_rows_reach_store_before_turn_completes(self, plugin):
+        engine = plugin.ctx.engine
+        engine.on_session_start("kanban-session", platform="kanban")
+        pre_llm = plugin.hooks["pre_llm_call"][0]
+        pre_api = plugin.hooks["pre_api_request"][0]
+        history = [{"role": "user", "content": "run the long task"}]
+        pre_llm(session_id="kanban-session", turn_id="turn-1", user_message="run the long task",
+                conversation_history=list(history))
+        for i in range(5):
+            pre_api(session_id="kanban-session", turn_id="turn-1", conversation_history=list(history))
+            history += [
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"c{i}", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": f"c{i}", "content": f"step {i}"},
+            ]
+        pre_api(session_id="kanban-session", turn_id="turn-1", conversation_history=list(history))
+        # The worker dies here: post_llm_call never fires.
+        rows = engine._store.get_session_messages("kanban-session")
+        assert len(rows) == len(history)
+        assert [r["content"] for r in rows[-1:]] == ["step 4"]
+
+    def test_turn_end_ingest_after_incremental_writes_adds_no_duplicates(self, plugin):
+        engine = plugin.ctx.engine
+        engine.on_session_start("s", platform="desktop")
+        pre_llm = plugin.hooks["pre_llm_call"][0]
+        pre_api = plugin.hooks["pre_api_request"][0]
+        history = [{"role": "user", "content": "hi"}]
+        pre_llm(session_id="s", turn_id="t1", conversation_history=list(history))
+        pre_api(session_id="s", turn_id="t1", conversation_history=list(history))
+        history += [{"role": "assistant", "content": "hello"}]
+        engine.ingest(history)  # what the post_llm_call hook does at turn end
+        assert [r["content"] for r in engine._store.get_session_messages("s")] == ["hi", "hello"]
+
+    def test_requests_of_a_turn_without_pre_llm_call_are_ignored(self, plugin):
+        """Detached forks (background review) share the session id but skip pre_llm_call."""
+        engine = plugin.ctx.engine
+        engine.on_session_start("parent", platform="desktop")
+        pre_llm = plugin.hooks["pre_llm_call"][0]
+        pre_api = plugin.hooks["pre_api_request"][0]
+        pre_llm(session_id="parent", turn_id="live-turn", conversation_history=[{"role": "user", "content": "x"}])
+        fork_history = [{"role": "user", "content": "x"}, {"role": "user", "content": "REVIEW HARNESS PROMPT"}]
+        pre_api(session_id="parent", turn_id="fork-turn", conversation_history=fork_history)
+        assert engine._store.get_session_count("parent") == 0
+
+    def test_unbound_session_is_ignored(self, plugin):
+        pre_llm = plugin.hooks["pre_llm_call"][0]
+        pre_api = plugin.hooks["pre_api_request"][0]
+        pre_llm(session_id="nobody", turn_id="t", conversation_history=[{"role": "user", "content": "x"}])
+        assert pre_api(session_id="nobody", turn_id="t", conversation_history=[{"role": "user", "content": "x"}]) is None
+
+    def test_busy_store_skips_without_raising(self, plugin, monkeypatch):
+        import sqlite3
+
+        engine = plugin.ctx.engine
+        engine.on_session_start("busy", platform="kanban")
+        pre_llm = plugin.hooks["pre_llm_call"][0]
+        pre_api = plugin.hooks["pre_api_request"][0]
+        pre_llm(session_id="busy", turn_id="t", conversation_history=[{"role": "user", "content": "x"}])
+
+        def locked(messages):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(engine, "ingest", locked)
+        assert pre_api(session_id="busy", turn_id="t", conversation_history=[{"role": "user", "content": "x"}]) is None
+        assert engine.ingest_incremental([{"role": "user", "content": "x"}]) is False
