@@ -5455,6 +5455,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             ignored_messages=ignored_original_messages,
         )
         restored_prefix = None
+        # Set only when this pass's existing-session reconciliation could not
+        # prove where the replay ends and fell back to re-persisting the whole
+        # incoming list ("persisted ambiguous delta"). Normal appends never
+        # consult the store-side dedupe below.
+        replay_dedupe_armed = False
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5478,6 +5483,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
                                    if restored_prefix is None else len(restored_prefix.text))
             self._ingest_cursor_needs_reconcile = False
+            replay_dedupe_armed = (
+                restored_prefix is None
+                and self._ingest_cursor == 0
+                and self._last_ingest_reconciliation.get("action") == "persisted batch"
+            )
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
             cached_source_identities = getattr(self, "_last_active_replay_source_identities", None)
@@ -5745,6 +5755,20 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
             return self._remember_active_replay_messages(messages, active_replay_messages)
 
+        if replay_dedupe_armed:
+            messages_to_store_with_index = self._drop_already_stored_replay_rows(
+                messages_to_store_with_index,
+                original_by_index=messages,
+            )
+            if not messages_to_store_with_index:
+                self._ingest_cursor = n
+                self._compression_boundary_ingest_pending = False
+                self._compression_boundary_active_placeholder_digest_budget = {}
+                self._compression_boundary_active_placeholder_digest_ordinals = {}
+                self._compression_boundary_stored_placeholder_digest_counts = {}
+                self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
+                return self._remember_active_replay_messages(messages, active_replay_messages)
+
         protected_messages = protect_messages_for_ingest(
             [msg for _idx, msg in messages_to_store_with_index],
             session_id=self._session_id,
@@ -5824,6 +5848,128 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return isinstance(content, str) and content.startswith(
             "[Externalized payload: kind=raw_payload;"
         )
+
+    # -- Internal: ambiguous-replay dedupe ----------------------------------
+
+    _REPLAY_DEDUPE_EXTERNALIZED_RE = re.compile(
+        r"\[(?:Externalized LCM ingest payload|Externalized payload|Externalized tool output|"
+        r"GC'd externalized (?:tool output|payload))[^\]]*\]"
+    )
+
+    @classmethod
+    def _replay_dedupe_text(cls, content: Any) -> str:
+        """Text view used to recognise an already-stored copy of a message.
+
+        Hosts re-render the same message differently across process restarts:
+        a multimodal user turn is stored as a list of parts on first ingest and
+        replayed later as flattened text, LCM's own externalization rewrites a
+        large part into a reference whose filename is unique per write, and
+        trailing whitespace drifts. Those are the differences that make
+        restart reconciliation fall back to re-persisting a whole transcript.
+        """
+        if isinstance(content, str):
+            try:
+                decoded = json.loads(content)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                decoded = None
+            if isinstance(decoded, list) and normalize_content_value(decoded) == content:
+                content = decoded
+        text = text_content_for_pattern_matching(content) or ""
+        text = cls._REPLAY_DEDUPE_EXTERNALIZED_RE.sub("[externalized]", text)
+        return "\n".join(line.rstrip() for line in text.strip().splitlines())
+
+    @classmethod
+    def _replay_dedupe_key(
+        cls,
+        role: Any,
+        content: Any,
+        tool_call_id: Any,
+        tool_calls: Any,
+    ) -> tuple[str, str, str, str]:
+        text = cls._replay_dedupe_text(content)
+        if isinstance(tool_calls, str):
+            try:
+                tool_calls = json.loads(tool_calls)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                pass
+        calls_identity = cls._stable_tool_calls_identity(tool_calls)
+        return (
+            str(role or "unknown"),
+            hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(),
+            str(tool_call_id or ""),
+            hashlib.sha256(calls_identity.encode("utf-8", "replace")).hexdigest() if calls_identity else "",
+        )
+
+    def _stored_replay_dedupe_counts(self) -> Counter:
+        counts: Counter = Counter()
+        after = 0
+        while True:
+            page = self._store.get_session_messages_after(self._session_id, after_store_id=after)
+            if not page:
+                break
+            for row in page:
+                counts[self._replay_dedupe_key(
+                    row.get("role"), row.get("content"), row.get("tool_call_id"), row.get("tool_calls"),
+                )] += 1
+            after = page[-1]["store_id"]
+        return counts
+
+    def _drop_already_stored_replay_rows(
+        self,
+        rows: list[tuple[int, Dict[str, Any]]],
+        *,
+        original_by_index: List[Dict[str, Any]],
+    ) -> list[tuple[int, Dict[str, Any]]]:
+        """Keep only rows of an ambiguous whole-list replay that the store lacks.
+
+        Called only after restart reconciliation gave up and is about to write
+        the entire incoming list again. Occurrences are counted, not just
+        presence: if the batch carries a message k times and the store already
+        holds it j times, the last k - j occurrences are written. A genuinely
+        repeated message (the same "continue" sent twice) therefore still lands
+        once per extra occurrence, while a replay of rows that are already
+        durable writes nothing.
+        """
+        try:
+            stored = self._stored_replay_dedupe_counts()
+        except Exception as exc:  # fail open: persisting a duplicate beats losing a row
+            logger.warning("LCM replay dedupe skipped (store read failed): %s", exc)
+            return rows
+        if not stored:
+            return rows
+        keyed: list[tuple[tuple[str, str, str, str], tuple[int, Dict[str, Any]]]] = []
+        batch_counts: Counter = Counter()
+        for absolute_idx, msg in rows:
+            original = original_by_index[absolute_idx] if 0 <= absolute_idx < len(original_by_index) else msg
+            # The pre-protection original is what a later replay re-renders,
+            # so key on it; fall back to the replay copy for synthetic rows.
+            key = self._replay_dedupe_key(
+                original.get("role", msg.get("role")),
+                original.get("content", msg.get("content")),
+                original.get("tool_call_id", msg.get("tool_call_id")),
+                original.get("tool_calls", msg.get("tool_calls")),
+            )
+            keyed.append((key, (absolute_idx, msg)))
+            batch_counts[key] += 1
+        skip_remaining = {key: min(count, stored.get(key, 0)) for key, count in batch_counts.items()}
+        kept: list[tuple[int, Dict[str, Any]]] = []
+        for key, row in keyed:
+            if skip_remaining.get(key, 0) > 0:
+                skip_remaining[key] -= 1
+                continue
+            kept.append(row)
+        skipped = len(rows) - len(kept)
+        if skipped:
+            self._last_ingest_reconciliation = {
+                **self._last_ingest_reconciliation,
+                "replay_dedupe_skipped": skipped,
+                "replay_dedupe_kept": len(kept),
+            }
+            logger.info(
+                "LCM replay dedupe: session=%s skipped %d already-stored rows, kept %d new",
+                self._session_id, skipped, len(kept),
+            )
+        return kept
 
     def _get_store_ids_for_messages(self, messages: List[Dict[str, Any]]) -> List[int]:
         ids_by_message_id = self._get_store_id_map_for_messages(messages)
