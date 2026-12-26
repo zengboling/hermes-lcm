@@ -2761,6 +2761,28 @@ class TestMessageStore:
         plan = [row[3] for row in store._conn.execute(f"EXPLAIN QUERY PLAN {sql}").fetchall()]
         assert any("MATERIALIZE top" in detail for detail in plan)
 
+    def test_search_rows_carry_the_same_columns_as_get(self, store):
+        """search() spells out its column list; a swapped column must not pass."""
+        store_id = store.append(
+            "columns",
+            {
+                "role": "assistant",
+                "content": "zebracolumn marker",
+                "reasoning_content": "distinct reasoning text",
+                "timestamp": 1_700_000_000.0,
+            },
+            token_estimate=7,
+            source="cli",
+            conversation_id="lane-1",
+        )
+        expected = store.get(store_id)
+        assert expected["reasoning_content"] == "distinct reasoning text"
+        assert expected["observed_at_source"] != expected["reasoning_content"]
+
+        (hit,) = store.search("zebracolumn")
+
+        assert {key: hit[key] for key in expected} == expected
+
     def test_search_two_stage_matches_single_stage_oracle_across_filters_and_sorts(self, store):
         base_ts = 1_700_000_000.0
         samples = [
