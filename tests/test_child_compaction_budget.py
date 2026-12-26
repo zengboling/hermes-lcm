@@ -294,6 +294,11 @@ def _steer(text: str) -> str:
     return f"[STEER]\n{text}\n[/STEER]"
 
 
+def _record_absorbed(survivor: dict, dropped: dict) -> None:
+    if dropped.get("uid"):
+        survivor.setdefault("absorbed", []).append(dropped["uid"])
+
+
 @pytest.fixture
 def host_markers(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
@@ -303,7 +308,11 @@ def host_markers(monkeypatch: pytest.MonkeyPatch) -> None:
         "agent": {"__path__": []},
         "agent.prompt_builder": {"STEER_MARKER_OPEN": "[STEER]", "STEER_MARKER_CLOSE": "[/STEER]"},
         "session_rules": {"__path__": []},
-        "session_rules.turns": {"_INFLIGHT_TASK_REPLAY_HEADER": _REPLAY_HEADER},
+        "session_rules.turns": {
+            "_INFLIGHT_TASK_REPLAY_HEADER": _REPLAY_HEADER,
+            "drop_stale_api_content": lambda msg: msg.pop("api_content", None),
+            "record_absorbed_message": _record_absorbed,
+        },
     }.items():
         module = ModuleType(name)
         for key, value in attrs.items():
@@ -333,7 +342,7 @@ def test_steer_fold_keeps_steers_once_and_drops_host_nudges(host_markers: None) 
     ]
     assert messages[0]["content"] == "brief"
     assert fold(_FoldCompressor(), folded) is None
-    assert fold(_FoldCompressor(), [*folded, {"role": "user", "content": f"{header}\n{first}"}]) == folded
+    assert fold(_FoldCompressor(), [*folded, {"role": "user", "content": f"{header}\n{second}"}]) == folded
 
 
 def test_delegate_noop_retries_with_the_steer_folded(
@@ -360,5 +369,86 @@ def test_delegate_noop_retries_with_the_steer_folded(
         )
         assert calls == [["brief", steer], [f"brief\n\n{steer}"]]
         assert result == [{"role": "user", "content": f"brief\n\n{steer}"}]
+    finally:
+        child.engine.shutdown()
+
+
+def _user(content: str, **extra) -> dict:
+    return {"role": "user", "content": content, **extra}
+
+
+def test_steer_fold_drops_the_stale_sidecar_and_records_the_steer(host_markers: None) -> None:
+    messages = [_user("brief", api_content="brief + injected", uid="b"), _user(_steer("x"), uid="s")]
+    folded = LCMEngine._fold_steers_into_brief(_FoldCompressor(), messages)
+    assert folded == [_user(f"brief\n\n{_steer('x')}", uid="b", absorbed=["s"])]
+    assert messages[0] == _user("brief", api_content="brief + injected", uid="b")
+
+
+def test_steer_fold_keeps_the_newest_instruction_last(host_markers: None) -> None:
+    fold = LCMEngine._fold_steers_into_brief
+    json_steer, yaml_steer = _steer("use JSON"), _steer("use YAML")
+    messages = [_user("Read the files. Then stop.")]
+    for steer in (json_steer, yaml_steer, json_steer):
+        messages = fold(_FoldCompressor(), [*messages, _user(steer)])
+    assert messages == [_user(f"Read the files. Then stop.\n\n{yaml_steer}\n\n{json_steer}")]
+    restated = _user(f"{_REPLAY_HEADER}\n{yaml_steer}")
+    assert fold(_FoldCompressor(), [*messages, restated])[0]["content"].endswith(f"{json_steer}\n\n{yaml_steer}")
+    # A plain follow-up is a new turn even when the brief already contains its text.
+    followed = fold(_FoldCompressor(), [_user("Read the files. Then stop."), _user("Read the files.")])
+    assert followed == [_user("Read the files. Then stop.\n\nRead the files.")]
+
+
+def test_steer_fold_keeps_a_steer_that_quotes_the_replay_header(host_markers: None) -> None:
+    steer = _steer(f"why do I see {_REPLAY_HEADER} here?")
+    folded = LCMEngine._fold_steers_into_brief(_FoldCompressor(), [_user("brief"), _user(steer)])
+    assert folded == [_user(f"brief\n\n{steer}")]
+
+
+@pytest.mark.parametrize("case", ["aborted", "would_grow", "retry_noop", "retry_grows", "retry_raises", "fold_raises"])
+def test_steer_fold_is_not_reported_as_compaction(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch, host_markers: None, case: str
+) -> None:
+    calls: list = []
+
+    class Compressor(_FoldCompressor):
+        _last_compress_aborted = case == "aborted"
+        _last_compress_refused_would_grow = case == "would_grow"
+
+        def _find_last_user_message_idx(self, messages, head_end):
+            if case == "fold_raises":
+                raise TypeError("changed host signature")
+            return super()._find_last_user_message_idx(messages, head_end)
+
+        def compress(self, messages, force=False, **_kwargs):
+            calls.append(force)
+            if len(calls) > 1 and case == "retry_raises":
+                raise RuntimeError("summary failed")
+            if len(calls) > 1 and case == "retry_grows":
+                return [*messages, {"role": "assistant", "content": "longer " * 200}]
+            return messages
+
+    child = DelegateRunFrame(prototype)
+    messages = [_user("brief"), {"role": "assistant", "content": "summary"}, _user(_steer("x"))]
+    try:
+        monkeypatch.setattr(child.engine, "_get_host_fallback_compressor", lambda *_a, **_k: Compressor(), raising=False)
+        assert child.compress(messages, current_tokens=468_000) == messages
+        assert child.engine._last_compression_made_progress is False
+        assert calls == [False] * (2 if case.startswith("retry") else 1)
+    finally:
+        child.engine.shutdown()
+
+
+def test_unknown_tokens_ignores_pressure_gated_for_another_session(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list = []
+    _stub_fallback(monkeypatch, calls)
+    child = DelegateRunFrame(prototype)
+    messages = [_user("brief")]
+    try:
+        child.usage(100)
+        child.engine._bypass_gated_pressure = ("another-session", 225_000)
+        assert child.compress(messages, current_tokens=0) == messages
+        assert calls == []
     finally:
         child.engine.shutdown()
