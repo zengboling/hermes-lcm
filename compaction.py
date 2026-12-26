@@ -57,6 +57,9 @@ class CompactionMixin:
                 return False
             if prompt_tokens is not None:
                 tokens = prompt_tokens
+                # Overwritten by every explicit gate call, so only the newest
+                # verdict can size a following compress(current_tokens=0).
+                self._bypass_gated_pressure = (self._bypass_lcm_session_id(), tokens)
             else:
                 auxiliary_session_id = self._thread_context_session_id()
                 if auxiliary_session_id:
@@ -493,8 +496,21 @@ class CompactionMixin:
                     auxiliary_prompt_tokens = self._current_auxiliary_prompt_tokens(
                         auxiliary_session_id
                     )
-                    if auxiliary_prompt_tokens > 0:
-                        bypass_current_tokens = auxiliary_prompt_tokens
+                    # Zero asks for a recount: the host may have adopted a longer
+                    # durable transcript since the last provider usage, and the
+                    # message list alone omits the system prompt and tool schemas.
+                    # Too low a size here is a no-op that blocks the host's later
+                    # preflight passes for the rest of the turn.
+                    gated_session_id, gated_tokens = self._bypass_gated_pressure
+                    known_tokens = max(
+                        auxiliary_prompt_tokens,
+                        gated_tokens if gated_session_id == auxiliary_session_id else 0,
+                    )
+                    # With no usage at all, leave the size unknown: the bypass
+                    # path counts the messages itself.
+                    if known_tokens > 0:
+                        bypass_current_tokens = max(known_tokens, count_messages_tokens(messages))
+            self._bypass_gated_pressure = ("", 0)
             return self._compress_lcm_bypassed_session(
                 messages,
                 current_tokens=bypass_current_tokens,

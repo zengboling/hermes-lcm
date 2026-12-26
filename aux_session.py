@@ -581,6 +581,34 @@ class AuxiliarySessionMixin:
             del frame
         return 0
 
+    def _in_process_caller_is_delegate_child(self, session_id: str) -> bool:
+        """Whether *session_id* belongs to a live ``delegate_task`` child frame.
+
+        Narrower than ``_caller_is_auxiliary_agent_frame``: background review
+        and memory-only agents have no task brief in their first user turn.
+        """
+        frame = inspect.currentframe()
+        try:
+            frame = frame.f_back if frame is not None else None
+            for _ in range(32):
+                if frame is None:
+                    return False
+                caller_self = frame.f_locals.get("self")
+                if (
+                    caller_self is not None
+                    and session_id
+                    and str(getattr(caller_self, "session_id", "") or "") == session_id
+                    and (
+                        getattr(caller_self, "_subagent_id", None)
+                        or str(getattr(caller_self, "log_prefix", "") or "").strip().startswith("[subagent-")
+                    )
+                ):
+                    return True
+                frame = frame.f_back
+        finally:
+            del frame
+        return False
+
     def _in_process_parent_session_id(
         self,
         kwargs: Dict[str, Any],

@@ -178,6 +178,11 @@ class BypassMixin:
 
     def _sync_host_fallback_compressor(self, compressor: Any) -> None:
         """Keep the delegated native compressor aligned with LCM runtime metadata."""
+        # Hermes pins a delegate's brief only when the child's engine is its own
+        # ContextCompressor. This one stands in for it, so pin here as well:
+        # otherwise a steer replaces the brief as the turn compaction restates.
+        if self._in_process_caller_is_delegate_child(self._bypass_lcm_session_id()):
+            compressor.pin_task_turn = True
         update_model = getattr(compressor, "update_model", None)
         context_length = self.context_length or self.raw_context_length
         if callable(update_model) and context_length > 0:

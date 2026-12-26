@@ -35,6 +35,7 @@ class ResetStateMixin:
         self._last_compression_noop_reason = ""
         self._last_compression_made_progress = False
         self._verify_compaction_cleared_threshold = False
+        self._bypass_gated_pressure = ("", 0)
         self._last_boundary_skip_time = 0
         self._compaction_telemetry_counter_rebaseline_pending = True
         self._compaction_telemetry_turn_reset_pending = False

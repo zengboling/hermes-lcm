@@ -173,3 +173,103 @@ def test_child_usage_keeps_bound_parent_verification_armed(prototype: LCMEngine)
         assert prototype._verify_compaction_cleared_threshold is True
     finally:
         own.shutdown()
+
+
+def _stub_fallback(monkeypatch: pytest.MonkeyPatch, calls: list) -> None:
+    """Replace only the host compressor class, keeping LCM's own construction path."""
+    import sys
+    from types import ModuleType
+
+    class FakeContextCompressor:
+        pin_task_turn = False
+
+        def __init__(self, *args, **kwargs) -> None:
+            self.compression_count = 0
+
+        def compress(self, messages, current_tokens=None, focus_topic=None, force=False):
+            calls.append((current_tokens, self.pin_task_turn))
+            self.compression_count += 1
+            return [{"role": "user", "content": "compacted"}]
+
+    agent_module = sys.modules.get("agent") or ModuleType("agent")
+    if not hasattr(agent_module, "__path__"):
+        monkeypatch.setattr(agent_module, "__path__", [], raising=False)
+    compressor_module = ModuleType("agent.context_compressor")
+    compressor_module.ContextCompressor = FakeContextCompressor
+    monkeypatch.setitem(sys.modules, "agent", agent_module)
+    monkeypatch.setitem(sys.modules, "agent.context_compressor", compressor_module)
+
+
+class DelegateRunFrame(ChildAgentFrame):
+    def compress(self, messages, **kwargs):
+        return self.engine.compress(messages, **kwargs)
+
+    def due(self, tokens: int) -> bool:
+        return self.engine.should_compress(tokens)
+
+    def usage(self, tokens: int) -> None:
+        self.engine.update_from_response({"prompt_tokens": tokens})
+
+
+def test_delegate_fallback_pins_the_task_brief(prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list = []
+    _stub_fallback(monkeypatch, calls)
+    child = DelegateRunFrame(prototype)
+    try:
+        child.compress([{"role": "user", "content": "brief"}], current_tokens=468_000)
+        assert calls == [(468_000, True)]
+    finally:
+        child.engine.shutdown()
+
+
+def test_background_review_fallback_does_not_pin(prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list = []
+    _stub_fallback(monkeypatch, calls)
+    child = DelegateRunFrame(prototype)
+    child.log_prefix = ""
+    child._memory_write_origin = "background_review"
+    try:
+        child.compress([{"role": "user", "content": "review"}], current_tokens=468_000)
+        assert calls == [(468_000, False)]
+    finally:
+        child.engine.shutdown()
+
+
+def test_unknown_tokens_recounts_an_adopted_longer_transcript(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list = []
+    _stub_fallback(monkeypatch, calls)
+    child = DelegateRunFrame(prototype)
+    try:
+        child.usage(219_000)  # stale: from before the host adopted more rows
+        monkeypatch.setattr("hermes_lcm.compaction.count_messages_tokens", lambda _messages: 221_000)
+        child.compress([{"role": "user", "content": "brief"}], current_tokens=0)
+        assert calls == [(221_000, True)]
+    finally:
+        child.engine.shutdown()
+
+
+def test_unknown_tokens_uses_the_pressure_the_host_just_gated_on(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tool schemas and the system prompt count toward the gate, not the message list."""
+    calls: list = []
+    _stub_fallback(monkeypatch, calls)
+    child = DelegateRunFrame(prototype)
+    messages = [{"role": "user", "content": "brief"}]
+    try:
+        child.usage(219_000)
+        assert child.due(225_000)
+        child.compress(messages, current_tokens=0)
+        assert calls == [(225_000, True)]
+        # Consumed once: a later unknown-size call must not reuse old pressure.
+        assert child.compress(messages, current_tokens=0) == messages
+        assert len(calls) == 1
+        # A newer below-threshold verdict also discards it.
+        assert child.due(225_000)
+        assert not child.due(100)
+        assert child.compress(messages, current_tokens=0) == messages
+        assert len(calls) == 1
+    finally:
+        child.engine.shutdown()

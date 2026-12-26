@@ -823,6 +823,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         self._last_compression_noop_reason = ""
         self._last_compression_made_progress = False
         self._verify_compaction_cleared_threshold = False
+        # (session id, request tokens) from the newest explicit gate call on the
+        # LCM-bypassed path; sizes a following compress(current_tokens=0).
+        self._bypass_gated_pressure: tuple[str, int] = ("", 0)
         # Ingest-failure tracking. The core promise is that nothing is ever
         # lost, but a swallowed persistence error (disk full, DB locked,
         # corruption) silently breaks it: the turn continues while messages
