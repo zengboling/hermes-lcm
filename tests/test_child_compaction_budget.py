@@ -273,3 +273,92 @@ def test_unknown_tokens_uses_the_pressure_the_host_just_gated_on(
         assert len(calls) == 1
     finally:
         child.engine.shutdown()
+
+
+class _FoldCompressor:
+    pin_task_turn = True
+    compression_count = 0
+    NUDGE = "Continue the delegated task."
+
+    def _find_last_user_message_idx(self, messages, head_end):
+        return next((i for i in range(len(messages) - 1, head_end - 1, -1) if messages[i]["role"] == "user"), -1)
+
+    def _task_for_restatement(self, messages, inflight):
+        return {"role": "user", "content": self.NUDGE}
+
+
+_REPLAY_HEADER = "[STILL IN PROGRESS]"
+
+
+def _steer(text: str) -> str:
+    return f"[STEER]\n{text}\n[/STEER]"
+
+
+@pytest.fixture
+def host_markers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType
+
+    for name, attrs in {
+        "agent": {"__path__": []},
+        "agent.prompt_builder": {"STEER_MARKER_OPEN": "[STEER]", "STEER_MARKER_CLOSE": "[/STEER]"},
+        "session_rules": {"__path__": []},
+        "session_rules.turns": {"_INFLIGHT_TASK_REPLAY_HEADER": _REPLAY_HEADER},
+    }.items():
+        module = ModuleType(name)
+        for key, value in attrs.items():
+            setattr(module, key, value)
+        monkeypatch.setitem(sys.modules, name, module)
+
+
+def test_steer_fold_keeps_steers_once_and_drops_host_nudges(host_markers: None) -> None:
+    header = _REPLAY_HEADER
+    first, second = _steer("first"), _steer("second")
+    messages = [
+        {"role": "user", "content": "brief"},
+        {"role": "assistant", "content": "summary"},
+        {"role": "user", "content": first},
+        {"role": "assistant", "content": "work"},
+        {"role": "user", "content": f"{header}\n{second}\nassistant text"},
+        {"role": "user", "content": f"{header}\n{_FoldCompressor.NUDGE}\nassistant text"},
+    ]
+    fold = LCMEngine._fold_steers_into_brief
+
+    folded = fold(_FoldCompressor(), messages)
+
+    assert folded == [
+        {"role": "user", "content": f"brief\n\n{first}\n\n{second}"},
+        {"role": "assistant", "content": "summary"},
+        {"role": "assistant", "content": "work"},
+    ]
+    assert messages[0]["content"] == "brief"
+    assert fold(_FoldCompressor(), folded) is None
+    assert fold(_FoldCompressor(), [*folded, {"role": "user", "content": f"{header}\n{first}"}]) == folded
+
+
+def test_delegate_noop_retries_with_the_steer_folded(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch, host_markers: None
+) -> None:
+    steer = _steer("also note sizes")
+    calls: list = []
+
+    class NoopUntilFolded(_FoldCompressor):
+        def compress(self, messages, **_kwargs):
+            calls.append([m["content"] for m in messages if m["role"] == "user"])
+            return messages if len(calls[-1]) > 1 else messages[:1]
+
+    child = DelegateRunFrame(prototype)
+    try:
+        monkeypatch.setattr(child.engine, "_get_host_fallback_compressor", lambda *_a, **_k: NoopUntilFolded(), raising=False)
+        result = child.compress(
+            [
+                {"role": "user", "content": "brief"},
+                {"role": "assistant", "content": "old work " * 50},
+                {"role": "user", "content": steer},
+            ],
+            current_tokens=468_000,
+        )
+        assert calls == [["brief", steer], [f"brief\n\n{steer}"]]
+        assert result == [{"role": "user", "content": f"brief\n\n{steer}"}]
+    finally:
+        child.engine.shutdown()

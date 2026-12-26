@@ -227,6 +227,59 @@ class BypassMixin:
             except Exception:
                 logger.debug("LCM host fallback compressor session bind failed", exc_info=True)
 
+    @staticmethod
+    def _fold_steers_into_brief(
+        compressor: Any, messages: List[Dict[str, Any]]
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Move mid-run steers, verbatim, onto the pinned brief; None if there are none.
+
+        The host anchors its tail on the newest user turn. With the brief pinned
+        too, a steer right after the summary leaves only that summary between
+        them, so every later pass is a structural no-op.
+        """
+        try:
+            from agent.prompt_builder import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
+            from session_rules.turns import _INFLIGHT_TASK_REPLAY_HEADER
+        except ImportError:
+            return None
+        find_anchor = getattr(compressor, "_find_last_user_message_idx", None)
+        restate = getattr(compressor, "_task_for_restatement", None)
+        brief_idx = next((i for i, m in enumerate(messages) if m.get("role") == "user"), -1)
+        if not callable(find_anchor) or not callable(restate) or brief_idx < 0:
+            return None
+        if not isinstance(messages[brief_idx].get("content"), str):
+            return None
+        folded = list(messages)
+        # The host's own "continue the delegated task" row: it re-adds one after
+        # every compaction, so folding it would grow the brief each time.
+        nudge = (restate(messages, messages[brief_idx]) or {}).get("content")
+        if not isinstance(nudge, str) or nudge == messages[brief_idx]["content"]:
+            return None
+        steers: list[str] = []
+        removed = False
+        while True:
+            idx = find_anchor(folded, brief_idx + 1)
+            if idx <= brief_idx or not isinstance(folded[idx].get("content"), str):
+                break
+            text = folded.pop(idx)["content"]
+            removed = True
+            if _INFLIGHT_TASK_REPLAY_HEADER in text:
+                text = text.rsplit(_INFLIGHT_TASK_REPLAY_HEADER, 1)[1].strip()
+                if text.startswith(nudge):
+                    continue
+                # A restated steer can carry assistant text the host merged in.
+                start, end = text.find(STEER_MARKER_OPEN), text.rfind(STEER_MARKER_CLOSE)
+                if 0 <= start < end:
+                    text = text[start : end + len(STEER_MARKER_CLOSE)]
+            if text not in steers and text not in messages[brief_idx]["content"]:
+                steers.insert(0, text)
+        if not removed:
+            return None
+        brief = dict(folded[brief_idx])
+        brief["content"] = "\n\n".join([brief["content"], *steers])
+        folded[brief_idx] = brief
+        return folded
+
     def _mirror_host_fallback_state(self, compressor: Any) -> None:
         for attr in (
             "_last_compress_aborted",
@@ -492,6 +545,18 @@ class BypassMixin:
                 self.compression_count += 1
                 self._last_compress_aborted = False
             return compacted
+        if getattr(compressor, "pin_task_turn", False) and compacted == safe_messages:
+            folded = self._fold_steers_into_brief(compressor, safe_messages)
+            if folded is not None:
+                try:
+                    retried = compressor.compress(
+                        folded, current_tokens=current_tokens, focus_topic=focus_topic, force=True
+                    )
+                except Exception:
+                    logger.warning("LCM delegate steer-fold compaction retry failed", exc_info=True)
+                else:
+                    if count_messages_tokens(retried) < count_messages_tokens(safe_messages):
+                        compacted = retried
         self._mirror_host_fallback_state(compressor)
         after_count = int(getattr(compressor, "compression_count", before_count) or before_count)
         self.compression_count += max(1, after_count - before_count)
