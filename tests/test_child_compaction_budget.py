@@ -141,3 +141,35 @@ def test_shared_bound_parent_remains_protected(prototype: LCMEngine) -> None:
         assert child.engine.threshold_tokens == 110_000
     finally:
         child.engine.shutdown()
+
+
+def test_child_compaction_verification_is_consumed_once(
+    prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    child = ChildAgentFrame(prototype)
+    messages = [{"role": "user", "content": "old work"}, {"role": "assistant", "content": "results"}]
+    fallback = Mock(compression_count=0)
+    fallback.compress.return_value = [{"role": "user", "content": "summarized child work"}]
+    monkeypatch.setattr(child.engine, "_get_host_fallback_compressor", lambda: fallback)
+    try:
+        child.compress_if_due(messages)
+        assert child.engine._last_compression_made_progress is True
+        # The host arms this after it commits the rewritten transcript.
+        child.engine._verify_compaction_cleared_threshold = True
+        child.gates(100)
+        assert child.engine._verify_compaction_cleared_threshold is False
+    finally:
+        child.engine.shutdown()
+
+
+def test_child_usage_keeps_bound_parent_verification_armed(prototype: LCMEngine) -> None:
+    prototype.update_model("parent-model", 200_000, provider="parent-provider")
+    prototype.on_session_start("parent", platform="cli", context_length=200_000)
+    child = ChildAgentFrame(prototype)
+    try:
+        prototype._verify_compaction_cleared_threshold = True
+        child.engine, own = prototype, child.engine
+        child.gates(100)
+        assert prototype._verify_compaction_cleared_threshold is True
+    finally:
+        own.shutdown()

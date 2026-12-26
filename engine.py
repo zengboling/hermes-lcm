@@ -1377,6 +1377,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def update_from_response(self, usage: Dict[str, Any]) -> None:
         if self._thread_context_stateless():
+            if not self._session_id:
+                # A delegate child's private clone: no foreground shares this
+                # flag, so its own usage must consume the verification once.
+                # A bound shared engine keeps the foreground's flag armed.
+                self._verify_compaction_cleared_threshold = False
             auxiliary_session_id = self._thread_context_session_id()
             if auxiliary_session_id:
                 prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
