@@ -43,6 +43,7 @@ def make(tmp_path, monkeypatch):
         if name.startswith("LCM_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
+    monkeypatch.setattr(config_reload, "_HOMES", {})
     return lambda name="a": Profile(tmp_path / name)
 
 
@@ -101,7 +102,7 @@ def test_invalid_edit_keeps_running_settings_and_logs_once(make, caplog, env, ya
     p.engine.should_compress(1)
     p.engine.should_compress(1)
     assert p.engine._config is before and p.engine.threshold_tokens == 80_000
-    assert caplog.text.count("not reloaded") == 1
+    assert caplog.text.count("not applied") == 1
     assert p.engine.get_status()["config_reload"]["error"]
     p.env("LCM_FRESH_TAIL_COUNT=9\n")
     p.yaml("lcm:\n  context_threshold: 0.6\n")
@@ -183,8 +184,234 @@ def test_host_ceiling_survives_a_reload(make):
 def test_unchanged_files_are_not_parsed_again(make, monkeypatch):
     p = make()
     p.engine.should_compress(1)
-    monkeypatch.setattr(config_reload, "_parse", lambda _: pytest.fail("parsed again"))
+    monkeypatch.setattr(config_reload, "_parse", lambda *_: pytest.fail("parsed again"))
     p.engine.should_compress(1)
+    p.engine.clone_for_agent().should_compress(1)
+
+
+@pytest.mark.parametrize("tail", ["OTHER={q}x{q}", "OTHER={q}"])  # line skipped, line swallowed
+@pytest.mark.parametrize("quote", ["'", '"'])
+@pytest.mark.parametrize("name", ["LCM_FRESH_TAIL_COUNT", "LCM_SUMMARY_MODEL", "LCM_CUSTOM_INSTRUCTIONS"])
+def test_unclosed_quote_never_exposes_the_lines_after_it(make, caplog, quote, name, tail):
+    caplog.set_level("DEBUG")
+    p = make()
+    p.env(f"{name}={quote}32\nOPENAI_API_KEY=sk-secret\n" + tail.format(q=quote) + "\n")
+    p.engine.should_compress(1)
+    status = p.engine.get_status()
+    assert name in status["config_reload"]["error"]
+    assert "sk-secret" not in caplog.text + repr(status) + repr(p.engine._config)
+    config_reload._HOMES.clear()  # the same file at startup
+    loaded = config_reload.load_home_config(str(p.home))
+    assert "sk-secret" not in caplog.text + repr(loaded)
+
+
+def test_empty_and_commented_settings_are_not_errors(make):
+    p = make()
+    p.env("# LCM_LEAF_CHUNK_TOKENS=x\nLCM_SUMMARY_MODEL=\nexport LCM_FRESH_TAIL_COUNT='7' # note\n")
+    p.engine.should_compress(1)
+    assert p.engine._config.fresh_tail_count == 7
+    assert not p.engine.get_status()["config_reload"]["error"]
+
+
+def test_values_are_not_echoed(make, caplog):
+    caplog.set_level("DEBUG")
+    p = make()
+    p.env("LCM_FRESH_TAIL_COUNT=sk-secret\nLCM_SUMMARY_MODEL=sk-secret\n")
+    p.yaml("lcm:\n  context_threshold: sk-secret\n")
+    p.engine.should_compress(1)
+    p.env("LCM_SUMMARY_MODEL=sk-secret\n")
+    p.yaml("lcm:\n  context_threshold: 0.8\n")
+    p.engine.should_compress(1)
+    assert p.engine._config.summary_model == "sk-secret"
+    assert "sk-secret" not in caplog.text
+
+
+def _delete(p, name):
+    (p.home / name).unlink()
+
+
+@pytest.mark.parametrize("damage", [
+    lambda p: _delete(p, ".env"),
+    lambda p: _delete(p, "config.yaml"),
+    lambda p: p.env(""),
+    lambda p: p.yaml("\n"),
+    lambda p: p.env("LCM_FRESH_TAIL_COUNT=bad\n"),
+    lambda p: p.yaml("lcm: [unclosed\n"),
+])
+def test_agent_created_while_a_file_is_broken_runs_on_the_same_settings(make, caplog, damage):
+    p = make()
+    p.env("LCM_FRESH_TAIL_COUNT=7\n")  # newer than the registered prototype
+    live = p.engine.clone_for_agent()
+    damage(p)
+    clones = [p.engine.clone_for_agent() for _ in range(3)]
+    for engine in (live, *clones):
+        engine.should_compress(1)
+        assert (engine._config.fresh_tail_count, engine.threshold_tokens) == (7, 80_000)
+        assert engine.get_status()["config_reload"]["error"]
+    assert caplog.text.count("not applied") == 1
+
+
+def test_restored_file_clears_the_error(make, caplog):
+    p = make()
+    p.engine.should_compress(1)
+    text = (p.home / "config.yaml").read_text()
+    for _ in range(2):
+        _delete(p, "config.yaml")
+        p.engine.should_compress(1)
+        assert p.engine.get_status()["config_reload"]["error"]
+        p.yaml(text)
+        p.engine.should_compress(1)
+        assert not p.engine.get_status()["config_reload"]["error"]
+    assert caplog.text.count("missing or empty") == 2
+
+
+def test_process_environment_is_never_used_for_a_profile(make, monkeypatch, tmp_path):
+    from hermes_cli import env_loader
+
+    # The launch profile's .env put these into the process; the host peels them back.
+    monkeypatch.setattr(env_loader, "environ_before_dotenv_all", dict)
+    monkeypatch.setenv("LCM_SUMMARY_FALLBACK_MODELS", "launch/model")
+    monkeypatch.setenv("LCM_DATABASE_PATH", "/launch/lcm.db")
+    p = make("b")
+    p.env("LCM_FRESH_TAIL_COUNT=9\n")
+    p.engine.should_compress(1)
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    _write(bad / ".env", "LCM_FRESH_TAIL_COUNT=bad\nLCM_LEAF_CHUNK_TOKENS=1234\n")
+    unreadable = tmp_path / "unreadable"
+    (unreadable / ".env").mkdir(parents=True)
+    for config in (p.engine._config, *(config_reload.load_home_config(str(h)) for h in (bad, unreadable))):
+        assert config.summary_fallback_models == [] and config.database_path == ""
+    assert config_reload.load_home_config(str(bad)).leaf_chunk_tokens == 1234
+
+
+def test_engine_moved_to_another_profile_takes_its_settings(make):
+    a, b = make("a"), make("b")
+    a.env("LCM_SUMMARY_FALLBACK_MODELS=a/private\n")
+    a.engine.should_compress(1)
+    b.env("LCM_FRESH_TAIL_COUNT=bad\n")
+    a.engine._hermes_home = str(b.home)
+    a.engine.should_compress(1)
+    assert a.engine._config.summary_fallback_models == []
+
+
+def test_deployment_and_managed_values(make, monkeypatch, tmp_path):
+    from hermes_cli import env_loader
+
+    managed = tmp_path / "managed"
+    managed.mkdir()
+    _write(managed / ".env", "LCM_FRESH_TAIL_COUNT=11\n")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
+    monkeypatch.setattr(env_loader, "environ_before_dotenv_all", lambda: {"LCM_LEAF_CHUNK_TOKENS": "777"})
+    p = make()
+    p.engine.should_compress(1)
+    assert (p.engine._config.fresh_tail_count, p.engine._config.leaf_chunk_tokens) == (11, 777)
+    _write(managed / ".env", "LCM_FRESH_TAIL_COUNT=12\n")
+    p.engine.should_compress(1)
+    assert p.engine._config.fresh_tail_count == 12
+
+
+def test_compress_alone_reads_the_edit_even_after_an_unused_approval(make, monkeypatch):
+    p = make()
+    used = []
+    monkeypatch.setattr(p.engine, "_compress_impl",
+                        lambda messages, **_: used.append(p.engine._config.fresh_tail_count) or messages)
+    assert p.engine.should_compress(90_000)
+    p.env("LCM_FRESH_TAIL_COUNT=5\n")
+    p.engine.compress([{"role": "user", "content": "x"}], force=True)
+    assert used == [5]
+
+
+def test_file_still_being_written_waits(make):
+    p = make()
+    p.engine.should_compress(1)
+    (p.home / ".env").write_text("LCM_FRESH_TAIL_COUNT=5\n")
+    p.engine.should_compress(1)
+    assert p.engine._config.fresh_tail_count == 32
+    for age in (60, -3600):  # a clock running ahead must not block it
+        stamp = time.time() - age
+        os.utime(p.home / ".env", (stamp, stamp))
+        p.engine.should_compress(1)
+        assert p.engine._config.fresh_tail_count == 5
+        p.env("LCM_FRESH_TAIL_COUNT=32\n")
+        p.engine.should_compress(1)
+        (p.home / ".env").write_text("LCM_FRESH_TAIL_COUNT=5\n")
+
+
+def test_edit_during_the_read_is_not_adopted(make, monkeypatch):
+    p = make()
+    p.engine.should_compress(1)
+    parse = config_reload._parse
+
+    def racing(home, files):
+        p.env("LCM_FRESH_TAIL_COUNT=6\n")
+        return parse(home, files)
+
+    p.env("LCM_FRESH_TAIL_COUNT=5\n")
+    monkeypatch.setattr(config_reload, "_parse", racing)
+    p.engine.should_compress(1)
+    assert p.engine._config.fresh_tail_count == 32
+    monkeypatch.setattr(config_reload, "_parse", parse)
+    p.engine.should_compress(1)
+    assert p.engine._config.fresh_tail_count == 6
+
+
+def test_read_failure_never_reaches_the_turn(make, monkeypatch):
+    p = make()
+    p.engine.should_compress(1)
+    for target in ("_read_files", "_home_config"):
+        with monkeypatch.context() as m:
+            m.setattr(config_reload, target, lambda *_: 1 / 0)
+            p.engine.should_compress(1)
+    assert p.engine._config.fresh_tail_count == 32
+
+
+def test_running_compaction_is_visible_in_status(make, monkeypatch):
+    p = make()
+    seen = []
+    monkeypatch.setattr(p.engine, "_compress_impl", lambda messages, **_: seen.append(
+        p.engine.get_status()["config_reload"]["held_by_compaction"]) or messages)
+    p.engine.compress([{"role": "user", "content": "x"}])
+    assert seen == [True]
+    assert not p.engine.get_status()["config_reload"]["held_by_compaction"]
+
+
+def test_helpers_and_child_compressor_follow_the_edit(make):
+    class Child:
+        _config_threshold_percent = 0.8
+        summary_model = "old"
+        _summary_model_fallen_back = True
+        _previous_summary = "kept"
+
+    p = make()
+    p.engine.should_compress(1)
+    p.engine._host_fallback_compressor = child = Child()
+    p.yaml("lcm:\n  context_threshold: 0.6\n")
+    p.env("LCM_SUMMARY_MODEL=new\nLCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD=9\nLCM_SUMMARY_SPEND_MAX_CALLS=77\n")
+    p.engine.should_compress(1)
+    assert p.engine._host_fallback_compressor is child
+    assert (child._config_threshold_percent, child.summary_model) == (0.6, "new")
+    assert (child._summary_model_fallen_back, child._previous_summary) == (False, "kept")
+    assert p.engine._summary_circuit_breaker.failure_threshold == 9
+    assert p.engine._summary_spend_guard.max_calls == 77
+
+
+def test_same_threshold_from_another_source_is_rederived(make):
+    p = make()
+    p.engine.should_compress(1)
+    before = p.engine._context_threshold_source
+    p.env("LCM_CONTEXT_THRESHOLD=0.8\n")
+    p.engine.should_compress(1)
+    assert p.engine._context_threshold_source != before
+
+
+def test_window_set_by_the_host_survives_a_reload(make):
+    p = make()
+    p.engine.should_compress(1)
+    p.engine.context_length = 50_000
+    p.yaml("lcm:\n  context_threshold: 0.6\n")
+    p.engine.should_compress(1)
+    assert (p.engine.context_length, p.engine.threshold_tokens) == (50_000, 30_000)
 
 
 def test_manually_built_engine_never_reads_files(tmp_path):

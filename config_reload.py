@@ -7,11 +7,12 @@ those files, never from ``os.environ``: one gateway process serves many profiles
 from __future__ import annotations
 
 import copy
+import hashlib
 import logging
 import math
+import re
 import threading
 import time
-from collections import OrderedDict
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -43,18 +44,18 @@ _BOOL_WORDS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
 _MUST_BE_POSITIVE = frozenset({"leaf_chunk_tokens", "summary_timeout_ms", "expansion_timeout_ms"})
 # A file changed this recently may still be being written; look again next time.
 _SETTLE_SECONDS = 1.0
+_ENV_LINE = re.compile(rb"^[ \t]*(?:export[ \t]+)?(LCM_[A-Z0-9_]+)[ \t]*=", re.MULTILINE)
+_ASSIGNMENT = re.compile(r"\n\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=")
 
 
-class _Snapshot(NamedTuple):
-    home: str
+class _Files(NamedTuple):
     env: bytes | None
     managed_env: bytes | None
     config_yaml: bytes | None
 
-
-_CACHE: OrderedDict[_Snapshot, LCMConfig | str] = OrderedDict()
-_CACHE_LOCK = threading.Lock()
-_CACHE_MAX = 64
+    def digests(self) -> tuple[bytes | None, ...]:
+        """What is remembered between reads: the files hold credentials."""
+        return tuple(None if data is None else hashlib.sha256(data).digest() for data in self)
 
 
 def _paths(home: str) -> tuple[Path, Path | None, Path]:
@@ -65,17 +66,18 @@ def _paths(home: str) -> tuple[Path, Path | None, Path]:
 
 
 def _read(path: Path | None) -> bytes | None:
-    """The file's bytes, None when absent. Any other failure raises OSError."""
+    """The file's bytes, None when absent or blank. Any other failure raises OSError."""
     if path is None:
         return None
     try:
-        return path.read_bytes()
+        data = path.read_bytes()
     except FileNotFoundError:
         return None
+    return data if data.strip() else None
 
 
-def _snapshot(home: str) -> _Snapshot:
-    return _Snapshot(home, *(_read(path) for path in _paths(home)))
+def _read_files(home: str) -> _Files:
+    return _Files(*(_read(path) for path in _paths(home)))
 
 
 def _still_settling(home: str) -> bool:
@@ -89,98 +91,180 @@ def _still_settling(home: str) -> bool:
     return False
 
 
-def _profile_env(home: str) -> dict[str, str]:
-    from hermes_cli.env_loader import environ_before_dotenv_all, resolve_home_dotenv
+def _deployment_env() -> dict[str, str]:
+    """``LCM_*`` from systemd or docker, without what any ``.env`` put into the process."""
+    from hermes_cli.env_loader import environ_before_dotenv_all
 
-    # Deployment-level values (systemd, docker) apply under every profile's files.
-    env = {k: v for k, v in environ_before_dotenv_all().items() if k.startswith("LCM_")}
+    return {k: v for k, v in environ_before_dotenv_all().items() if k.startswith("LCM_")}
+
+
+def _usable_yaml(data: bytes | None, problems: list[str]) -> dict[str, Any]:
+    """Parsed ``config.yaml`` without the settings ``from_env`` cannot use."""
+    if yaml is None:
+        problems.append("PyYAML is unavailable")
+        return {}
+    try:
+        cfg = yaml.safe_load(data or b"") or {}
+    except Exception as exc:
+        problems.append(f"config.yaml cannot be parsed ({type(exc).__name__})")
+        return {}
+    if not isinstance(cfg, dict):
+        problems.append("config.yaml is not a mapping")
+        return {}
+    for path in (("lcm", "context_threshold"), ("compression", "threshold"), ("auxiliary", "compression", "timeout")):
+        block = cfg
+        for depth, key in enumerate(path, 1):
+            value = block.get(key)
+            if value is None:
+                break
+            if depth < len(path):
+                if not isinstance(value, dict):
+                    problems.append(f"config.yaml {'.'.join(path[:depth])} is not a mapping")
+                    del block[key]
+                    break
+                block = value
+                continue
+            try:
+                float(value)
+            except (TypeError, ValueError):
+                problems.append(f"config.yaml {'.'.join(path)} is not a number")
+                del block[key]
+    return cfg
+
+
+def _usable_env(home: str, files: _Files, problems: list[str]) -> dict[str, str]:
+    from hermes_cli.env_loader import resolve_home_dotenv
+
+    env = _deployment_env()
+    own = resolve_home_dotenv(Path(home), include_managed=False)
     env.update((k, v) for k, v in resolve_home_dotenv(Path(home)).items() if k.startswith("LCM_"))
-    return env
-
-
-def _problem(env: dict[str, str], config: LCMConfig) -> str:
-    """Why this configuration must not replace a working one; empty when it may."""
+    # An unclosed quote makes the parser skip lines or swallow the ones after it.
+    for name in sorted({m.decode() for m in _ENV_LINE.findall(files.env or b"")} - set(own)):
+        problems.append(f"{name} in .env cannot be read")
+    for name, value in list(env.items()):
+        if "\n" in value and (name != "LCM_CUSTOM_INSTRUCTIONS" or _ASSIGNMENT.search(value)):
+            problems.append(f"{name} spans several lines; check its quotes")
+            del env[name]
     for spec in ENV_FIELD_SPECS:
         raw = env.get(spec.env_key)
         if raw is None or spec.name not in HOT_FIELDS or spec.py_type is str:
             continue
-        if spec.py_type is bool:
-            valid = raw.strip().lower() in _BOOL_WORDS
-        else:
-            try:
-                spec.py_type(raw)
-                valid = True
-            except ValueError:
-                valid = False
+        try:
+            valid = raw.strip().lower() in _BOOL_WORDS if spec.py_type is bool else spec.py_type(raw) is not None
+        except ValueError:
+            valid = False
         if not valid:
-            return f"{spec.env_key}={raw!r} is not a valid {spec.py_type.__name__}"
-    if not 0 < config.context_threshold <= 1:
-        return f"context_threshold={config.context_threshold!r} is not in (0, 1]"
+            problems.append(f"{spec.env_key} is not a valid {spec.py_type.__name__}")
+            del env[spec.env_key]
+    return env
+
+
+def _parse(home: str, files: _Files) -> tuple[LCMConfig, str]:
+    """The profile's configuration without its unusable values, and what those are.
+
+    The text goes to logs and to ``lcm_status``: it names settings, never values.
+    """
+    problems: list[str] = []
+    cfg = _usable_yaml(files.config_yaml, problems)
+    config = LCMConfig.from_sources(_usable_env(home, files, problems), cfg)
+    defaults = LCMConfig()
     for name in sorted(HOT_FIELDS):
         value = getattr(config, name)
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
-        if not math.isfinite(value) or (value < 0 and name != "incremental_max_depth"):
-            return f"{name}={value!r} is out of range"
-        if value == 0 and name in _MUST_BE_POSITIVE:
-            return f"{name} must be above 0"
-    return ""
+        if (
+            not math.isfinite(value)
+            or (value < 0 and name != "incremental_max_depth")
+            or (value == 0 and name in _MUST_BE_POSITIVE)
+            or (value > 1 and name == "context_threshold")
+        ):
+            problems.append(f"{name} is out of range")
+            setattr(config, name, getattr(defaults, name))
+    return config, "; ".join(problems)
 
 
-def _yaml_problem(cfg: dict[str, Any]) -> str:
-    """``from_env`` turns malformed YAML settings into defaults; name them instead."""
-    for section, key in (("lcm", "context_threshold"), ("compression", "threshold"),
-                         ("auxiliary", "compression")):
-        block = cfg.get(section)
-        if block is None:
-            continue
-        if not isinstance(block, dict):
-            return f"config.yaml {section} is not a mapping"
-        value = block.get(key)
-        label = f"{section}.{key}"
-        if section == "auxiliary":
-            if value is not None and not isinstance(value, dict):
-                return f"config.yaml {label} is not a mapping"
-            value, label = (value or {}).get("timeout"), f"{label}.timeout"
-        if value is None:
-            continue
+class _HomeConfig:
+    """Last good configuration of one profile, shared by all its engines.
+
+    Shared so that an agent created while a file is broken runs on the same
+    settings as the agents already running.
+    """
+
+    def __init__(self, home: str) -> None:
+        self.home = home
+        self.error = ""
+        self.restart_fields: list[str] = []
+        self._lock = threading.Lock()
+        self._config: LCMConfig | None = None
+        self._seen: tuple[bytes | None, ...] | None = None  # last files examined
+        self._seen_error = ""
+        self._good: tuple[bytes | None, ...] = (None, None, None)  # files behind _config
+
+    def current(self) -> LCMConfig:
+        """The configuration to run on. Same object until an edit is accepted."""
+        with self._lock:
+            try:
+                self._check_files()
+            except Exception as exc:
+                logger.debug("LCM configuration read failed", exc_info=True)
+                self._report(f"{type(exc).__name__} while reading it")
+                if self._config is None:
+                    self._config = self._without_files()
+            return self._config
+
+    @staticmethod
+    def _without_files() -> LCMConfig:
         try:
-            float(value)
-        except (TypeError, ValueError):
-            return f"config.yaml {label}={value!r} is not a number"
-    return ""
+            return LCMConfig.from_sources(_deployment_env(), {})
+        except ImportError:  # host without the profile env reader
+            return LCMConfig.from_env()
+
+    def _check_files(self) -> None:
+        files = _read_files(self.home)
+        digests = files.digests()
+        if digests == self._seen:
+            self._report(self._seen_error)
+            return
+        if self._config is not None:
+            if _still_settling(self.home):
+                return
+            for name, before, now in zip(files._fields, self._good, digests):
+                if before is not None and now is None:
+                    label = {"env": ".env", "managed_env": "managed .env", "config_yaml": "config.yaml"}[name]
+                    self._report(f"{label} is missing or empty")
+                    return
+        config, error = _parse(self.home, files)
+        if self._config is not None and _read_files(self.home).digests() != digests:
+            return  # edited while being read
+        self._seen, self._seen_error = digests, error
+        if self._config is None or not error:
+            self._config, self._good = config, digests
+        self._report(error)
+
+    def _report(self, error: str) -> None:
+        if error and error != self.error:
+            logger.warning("LCM configuration of %s has errors, those settings are not applied: %s", self.home, error)
+        self.error = error
+
+    def report_restart_fields(self, fields: list[str]) -> None:
+        with self._lock:
+            if fields and fields != self.restart_fields:
+                logger.warning("LCM settings of %s need a restart to take effect: %s", self.home, ", ".join(fields))
+            self.restart_fields = fields
 
 
-def _parse(snapshot: _Snapshot) -> LCMConfig | str:
-    """The profile's configuration, or why it is unusable."""
-    if yaml is None:
-        return "PyYAML is unavailable"
-    try:
-        cfg = yaml.safe_load(snapshot.config_yaml or b"") or {}
-    except Exception as exc:
-        # The message quotes file content, which can hold credentials.
-        return f"config.yaml cannot be parsed ({type(exc).__name__})"
-    if not isinstance(cfg, dict):
-        return "config.yaml is not a mapping"
-    env = _profile_env(snapshot.home)
-    config = LCMConfig.from_sources(env, cfg)
-    return _yaml_problem(cfg) or _problem(env, config) or config
+_HOMES: dict[str, _HomeConfig] = {}
+_HOMES_LOCK = threading.Lock()
+
+
+def _home_config(home: str) -> _HomeConfig:
+    with _HOMES_LOCK:
+        return _HOMES.setdefault(home, _HomeConfig(home))
 
 
 def load_home_config(home: str) -> LCMConfig:
-    """The configuration of one profile, for building its engine.
-
-    Unusable files, and hosts without the profile env reader, give ``from_env``.
-    """
-    try:
-        loaded = _parse(_snapshot(home))
-    except Exception as exc:
-        logger.debug("LCM profile configuration reader unavailable: %s", exc)
-        return LCMConfig.from_env()
-    if isinstance(loaded, str):
-        logger.warning("LCM configuration of %s: %s; reading the process environment", home, loaded)
-        return LCMConfig.from_env()
-    return loaded
+    """The configuration of one profile, for building its engine."""
+    return copy.deepcopy(_home_config(str(home)).current())
 
 
 class ConfigReloadMixin:
@@ -189,25 +273,18 @@ class ConfigReloadMixin:
     def _init_config_reload(self) -> None:
         self._config_reload_enabled = False
         self._config_reload_lock = threading.RLock()
-        self._config_reload_seen: _Snapshot | None = None
-        self._config_reload_error = ""
+        self._config_reload_loaded: LCMConfig | None = None
         self._config_reload_restart_fields: list[str] = []
         self._config_reload_count = 0
         self._config_in_use = 0
-        self._config_gate_passed = False
 
     def enable_config_reload(self) -> None:
         self._config_reload_enabled = True
 
     def _begin_compaction_config(self) -> None:
-        """Hold one configuration for a whole compaction.
-
-        A pass the gate just approved keeps the configuration that approved it.
-        """
+        """Hold one configuration for a whole compaction."""
         with self._config_reload_lock:
-            if not self._config_gate_passed:
-                self._refresh_config()
-            self._config_gate_passed = False
+            self._refresh_config()
             self._config_in_use += 1
 
     def _end_compaction_config(self) -> None:
@@ -222,59 +299,22 @@ class ConfigReloadMixin:
             if self._config_in_use:
                 return
             try:
-                self._refresh_config_locked(str(self._hermes_home))
-            except Exception as exc:
-                self._reject_config(f"{type(exc).__name__} while reading it")
-                logger.debug("LCM configuration reload failed", exc_info=True)
+                shared = _home_config(str(self._hermes_home))
+                loaded = shared.current()
+                if loaded is not self._config_reload_loaded:
+                    self._adopt_config(loaded, shared)
+                    self._config_reload_loaded = loaded
+            except Exception:
+                logger.warning("LCM configuration of %s could not be applied", self._hermes_home, exc_info=True)
 
-    def _refresh_config_locked(self, home: str) -> None:
-        seen = self._config_reload_seen
-        if seen is not None and seen.home != home:
-            seen = None
-        snapshot = _snapshot(home)
-        if snapshot == seen:
-            return
-        if seen is not None:
-            if _still_settling(home):
-                return
-            for name in ("env", "config_yaml"):
-                if getattr(seen, name) is not None and getattr(snapshot, name) is None:
-                    self._reject_config(f"{'.env' if name == 'env' else 'config.yaml'} disappeared")
-                    return
-        with _CACHE_LOCK:
-            loaded = _CACHE.get(snapshot)
-        if loaded is None:
-            loaded = _parse(snapshot)
-            if _snapshot(home) != snapshot:
-                return  # edited while being read
-            with _CACHE_LOCK:
-                _CACHE[snapshot] = loaded
-                while len(_CACHE) > _CACHE_MAX:
-                    _CACHE.popitem(last=False)
-        self._config_reload_seen = snapshot
-        if isinstance(loaded, str):
-            self._reject_config(loaded)
-            return
-        self._config_reload_error = ""
-        self._adopt_config(loaded, home)
-
-    def _reject_config(self, reason: str) -> None:
-        if reason != self._config_reload_error:
-            logger.warning(
-                "LCM configuration of %s not reloaded, keeping the running settings: %s",
-                self._hermes_home, reason,
-            )
-        self._config_reload_error = reason
-
-    def _adopt_config(self, loaded: LCMConfig, home: str) -> None:
+    def _adopt_config(self, loaded: LCMConfig, shared: _HomeConfig) -> None:
         old = self._config
         changed = {n for n in HOT_FIELDS if getattr(old, n) != getattr(loaded, n)}
         cold = sorted(
             n for n in vars(loaded)
             if n not in HOT_FIELDS and n not in _METADATA_FIELDS and getattr(old, n) != getattr(loaded, n)
         )
-        if cold and cold != self._config_reload_restart_fields:
-            logger.warning("LCM settings of %s need a restart to take effect: %s", home, ", ".join(cold))
+        shared.report_restart_fields(cold)
         self._config_reload_restart_fields = cold
 
         # A new object: readers holding the old one keep a consistent view.
@@ -303,10 +343,10 @@ class ConfigReloadMixin:
         guard.backoff_seconds = float(config.summary_spend_backoff_seconds)
         self._update_host_fallback_config(changed)
         logger.info(
-            "LCM configuration of %s reloaded: %s", home,
+            "LCM configuration of %s reloaded: %s", shared.home,
             ", ".join(
-                name if name == "custom_instructions"
-                else f"{name} {getattr(old, name)!r} -> {getattr(config, name)!r}"
+                f"{name} {getattr(old, name)} -> {getattr(config, name)}"
+                if isinstance(getattr(config, name), (int, float)) else name
                 for name in sorted(changed)
             ),
         )
@@ -318,7 +358,10 @@ class ConfigReloadMixin:
             )
             self.threshold_percent = self.context_threshold
             return
-        self._set_context_length(self.raw_context_length, source=self._context_length_source)
+        window = self.raw_context_length
+        if self._effective_context_length(window)[0] != self.context_length:
+            window = self.context_length  # assigned directly by the host (TUI)
+        self._set_context_length(window, source=self._context_length_source)
         # The host lowers the trigger once to what its summary model can read.
         ceiling = getattr(self, "_aux_context_ceiling", None)
         if isinstance(ceiling, int) and 0 < ceiling < self.threshold_tokens:
@@ -337,9 +380,12 @@ class ConfigReloadMixin:
             compressor._summary_model_fallen_back = False
 
     def _config_reload_status(self) -> dict[str, Any]:
+        enabled = self._config_reload_enabled and bool(self._hermes_home)
         return {
-            "enabled": self._config_reload_enabled,
+            "enabled": enabled,
             "reloads": self._config_reload_count,
-            "error": self._config_reload_error,
+            "error": _home_config(str(self._hermes_home)).error if enabled else "",
             "restart_required": list(self._config_reload_restart_fields),
+            # A compaction, possibly a timed-out one, still holds the configuration.
+            "held_by_compaction": self._config_in_use > 0,
         }

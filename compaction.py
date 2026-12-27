@@ -53,8 +53,7 @@ class CompactionMixin:
 
     def should_compress(self, prompt_tokens: int = None) -> bool:
         self._refresh_config()
-        self._config_gate_passed = self._should_compress(prompt_tokens)
-        return self._config_gate_passed
+        return self._should_compress(prompt_tokens)
 
     def _should_compress(self, prompt_tokens: int = None) -> bool:
         if self._bypasses_lcm_context_management():
@@ -89,8 +88,7 @@ class CompactionMixin:
         """Pre-flight check — also ingests messages into the store."""
         self._discard_session_end_handoff()
         self._refresh_config()
-        self._config_gate_passed = bool(self._should_compress_preflight(messages))
-        if not self._config_gate_passed:
+        if not self._should_compress_preflight(messages):
             return False
         self._arm_session_end_preflight(messages)
         return True
