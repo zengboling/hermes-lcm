@@ -195,16 +195,52 @@ def test_cancelled_fallback_restores_state_only_for_the_owning_attempt(build, mo
         return summary
 
     ownership = ModuleType("agent.conversation_compression")
-    ownership._caller_attempt_is_current = lambda _compressor: current
+    owner = _Owner(["backup-a", "backup-b"])
+    # The host marks attempts on the engine; the inner compressor always looks current.
+    ownership._caller_attempt_is_current = lambda marked: current if marked is owner else True
     monkeypatch.setitem(sys.modules, "agent.conversation_compression", ownership)
     compressor._last_summary_network_failure = False
     monkeypatch.setattr(type(compressor), "_generate_summary", generate)
     del compressor._generate_summary
-    LCMEngine._install_summary_fallback_models(_Owner(["backup-a", "backup-b"]), compressor)
+    LCMEngine._install_summary_fallback_models(owner, compressor)
     with pytest.raises(Cancelled):
         compressor._generate_summary([])
     assert compressor._last_summary_network_failure is not current
     assert compressor._summary_model_fallen_back is not current
+
+
+def test_latch_the_host_never_created_is_reset_after_failed_fallbacks(build):
+    compressor, _ = build(fail=[MAIN, "backup-a", "backup-b"], aux=MAIN)
+    del compressor._summary_model_fallen_back
+    type(compressor)._summary_model_fallen_back = False  # what the host's lazy read yields
+    assert compressor._generate_summary([]) is None
+    assert compressor._summary_model_fallen_back is False
+
+
+def test_auxiliary_failure_notice_survives_when_every_fallback_fails(build):
+    compressor, _ = build(fail=[AUX, MAIN, "backup-a", "backup-b"])
+    assert compressor._generate_summary([]) is None
+    assert compressor._last_aux_model_failure_model == AUX
+
+
+def test_notice_set_by_the_host_during_a_fallback_is_kept(build, monkeypatch):
+    """The host may recover a fallback's provider failure on its own main model."""
+    compressor, calls = build(fail=[AUX, MAIN])
+    host_generate = type(compressor)._generate_summary
+
+    def generate(self, turns, focus_topic=None, memory_context="", bypass_cooldown=False):
+        summary = host_generate(self, turns, focus_topic, memory_context, bypass_cooldown)
+        if calls[-1] == "backup-a":
+            assert self._last_aux_model_failure_error is None
+            self._last_aux_model_failure_model = "backup-a"
+        return summary
+
+    monkeypatch.setattr(type(compressor), "_generate_summary", generate)
+    del compressor._generate_summary
+    LCMEngine._install_summary_fallback_models(_Owner(["backup-a"]), compressor)
+    compressor._last_aux_model_failure_error = "auxiliary refused"
+    assert compressor._generate_summary([])
+    assert compressor._last_aux_model_failure_model == "backup-a"
 
 
 def test_cancellation_is_not_retried(build, monkeypatch):
