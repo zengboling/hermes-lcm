@@ -274,12 +274,19 @@ class BypassMixin:
             restated = text.lstrip().startswith(_INFLIGHT_TASK_REPLAY_HEADER)
             if restated:
                 text = text.lstrip().removeprefix(_INFLIGHT_TASK_REPLAY_HEADER).strip()
+                # Either marker means the host merged another user turn into this
+                # row, so everything beyond its own wording may be the user's.
+                merged = bool(row.get("_absorbed_message_uids") or row.get("_merged_turn_prefix"))
                 if text.startswith(nudge):
-                    continue
-                # A restated steer can carry assistant text the host merged in.
-                start, end = text.find(STEER_MARKER_OPEN), text.rfind(STEER_MARKER_CLOSE)
-                if 0 <= start < end:
-                    text = text[start : end + len(STEER_MARKER_CLOSE)]
+                    text = text.removeprefix(nudge).strip() if merged else ""
+                    if not text:
+                        continue
+                    restated = False
+                elif not merged:
+                    # A restated steer can carry assistant text the host merged in.
+                    start, end = text.find(STEER_MARKER_OPEN), text.rfind(STEER_MARKER_CLOSE)
+                    if 0 <= start < end:
+                        text = text[start : end + len(STEER_MARKER_CLOSE)]
             rows.insert(0, (text.strip(), restated, row))
         if not removed:
             return None

@@ -398,6 +398,32 @@ def test_steer_fold_keeps_the_newest_instruction_last(host_markers: None) -> Non
     assert followed == [_user("Read the files. Then stop.\n\nRead the files.")]
 
 
+def test_steer_fold_keeps_user_turns_the_host_merged_into_its_own_rows(host_markers: None) -> None:
+    fold = LCMEngine._fold_steers_into_brief
+    nudge, steer = f"{_REPLAY_HEADER}\n{_FoldCompressor.NUDGE}", _steer("skip c.txt")
+    for row, kept in (
+        (f"{nudge}\n\ndo not touch b.txt", "do not touch b.txt"),
+        (f"{nudge}\n\n{steer}", steer),
+        (f"{_REPLAY_HEADER}\npart two\n\n{steer}", f"part two\n\n{steer}"),
+        (f"{_REPLAY_HEADER}\n{steer}\n\npart two", f"{steer}\n\npart two"),
+    ):
+        folded = fold(_FoldCompressor(), [_user("brief"), _user(row, _absorbed_message_uids=["u"])])
+        assert folded == [_user(f"brief\n\n{kept}")]
+    prefixed = _user(f"{nudge}\n\nno uid yet", _merged_turn_prefix=nudge)
+    assert fold(_FoldCompressor(), [_user("brief"), prefixed]) == [_user("brief\n\nno uid yet")]
+    # Nothing but the host's own wording left: still dropped.
+    assert fold(_FoldCompressor(), [_user("brief"), _user(nudge, _absorbed_message_uids=["u"])]) == [_user("brief")]
+
+
+def test_steer_fold_adds_no_second_copy_of_a_restated_turn_and_keeps_its_input(host_markers: None) -> None:
+    fold = LCMEngine._fold_steers_into_brief
+    messages = [_user("Read a.txt, then stop.", absorbed=["a"]), _user("stop.", uid="f")]
+    assert fold(_FoldCompressor(), messages) == [_user("Read a.txt, then stop.\n\nstop.", absorbed=["a", "f"])]
+    assert messages[0]["absorbed"] == ["a"]
+    restated = _user(f"{_REPLAY_HEADER}\nstop.")
+    assert fold(_FoldCompressor(), [messages[0], restated]) == [messages[0]]
+
+
 def test_steer_fold_keeps_a_steer_that_quotes_the_replay_header(host_markers: None) -> None:
     steer = _steer(f"why do I see {_REPLAY_HEADER} here?")
     folded = LCMEngine._fold_steers_into_brief(_FoldCompressor(), [_user("brief"), _user(steer)])
