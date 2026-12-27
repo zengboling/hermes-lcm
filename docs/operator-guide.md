@@ -62,8 +62,7 @@ fallback models, timeouts, spend limits) need no restart: LCM re-reads the profi
 `.env` and `config.yaml` before each compaction decision; a file saved within the last
 second waits for the next one. An invalid edit is logged and the running settings stay;
 no further edit applies until it is fixed. The same holds for a deleted or empty file: to
-drop all its settings, leave a comment in it. Each `LCM_*` setting must be on one line
-(write `\n` inside double quotes for a line break) and must not contain `NAME_X=`.
+drop all its settings, leave a comment in it.
 A running compaction keeps the settings it started with; `lcm_status` shows
 `config_reload.held_by_compaction`, and one that never returns blocks reloads for that agent.
 A raised threshold is not re-checked against the summary model's window until the

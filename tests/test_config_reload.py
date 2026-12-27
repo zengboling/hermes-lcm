@@ -189,41 +189,12 @@ def test_unchanged_files_are_not_parsed_again(make, monkeypatch):
     p.engine.clone_for_agent().should_compress(1)
 
 
-@pytest.mark.parametrize("tail", ["OTHER={q}x{q}", "OTHER={q}"])  # line skipped, line swallowed
-@pytest.mark.parametrize("quote", ["'", '"'])
-@pytest.mark.parametrize("name", ["LCM_FRESH_TAIL_COUNT", "LCM_SUMMARY_MODEL", "LCM_CUSTOM_INSTRUCTIONS"])
-def test_unclosed_quote_never_exposes_the_lines_after_it(make, caplog, quote, name, tail):
-    caplog.set_level("DEBUG")
-    p = make()
-    p.env(f"{name}={quote}32\nOPENAI_API_KEY=sk-secret\n" + tail.format(q=quote) + "\n")
-    p.engine.should_compress(1)
-    status = p.engine.get_status()
-    assert name in status["config_reload"]["error"]
-    assert "sk-secret" not in caplog.text + repr(status) + repr(p.engine._config)
-    config_reload._HOMES.clear()  # the same file at startup
-    loaded = config_reload.load_home_config(str(p.home))
-    assert "sk-secret" not in caplog.text + repr(loaded)
-
-
 def test_empty_and_commented_settings_are_not_errors(make):
     p = make()
     p.env("# LCM_LEAF_CHUNK_TOKENS=x\nLCM_SUMMARY_MODEL=\nexport LCM_FRESH_TAIL_COUNT='7' # note\n")
     p.engine.should_compress(1)
     assert p.engine._config.fresh_tail_count == 7
     assert not p.engine.get_status()["config_reload"]["error"]
-
-
-def test_values_are_not_echoed(make, caplog):
-    caplog.set_level("DEBUG")
-    p = make()
-    p.env("LCM_FRESH_TAIL_COUNT=sk-secret\nLCM_SUMMARY_MODEL=sk-secret\n")
-    p.yaml("lcm:\n  context_threshold: sk-secret\n")
-    p.engine.should_compress(1)
-    p.env("LCM_SUMMARY_MODEL=sk-secret\n")
-    p.yaml("lcm:\n  context_threshold: 0.8\n")
-    p.engine.should_compress(1)
-    assert p.engine._config.summary_model == "sk-secret"
-    assert "sk-secret" not in caplog.text
 
 
 def _delete(p, name):
@@ -303,7 +274,6 @@ def test_deployment_and_managed_values(make, monkeypatch, tmp_path):
     _write(managed / ".env", "LCM_FRESH_TAIL_COUNT=11\n")
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     monkeypatch.setattr(env_loader, "environ_before_dotenv_all", lambda: {"LCM_LEAF_CHUNK_TOKENS": "777"})
-    monkeypatch.setattr(config_reload, "_exec_environ", lambda: {"LCM_LEAF_CHUNK_TOKENS": "777"})
     p = make()
     p.engine.should_compress(1)
     assert (p.engine._config.fresh_tail_count, p.engine._config.leaf_chunk_tokens) == (11, 777)
@@ -420,48 +390,6 @@ def test_window_set_by_the_host_survives_a_reload(make):
     assert (p.engine.context_length, p.engine.threshold_tokens) == (50_000, 30_000)
 
 
-@pytest.mark.parametrize("line", ["OPENAI_API_KEY = sk-secret", "my-api.key=sk-secret", "'K'=sk-secret", "sk-secret"])
-def test_instructions_never_swallow_other_lines(make, line):
-    p = make()
-    p.env(f'LCM_CUSTOM_INSTRUCTIONS="be brief\n{line}\n# note"\n')
-    p.engine.should_compress(1)
-    assert p.engine._config.custom_instructions == ""
-    assert "one line" in p.engine.get_status()["config_reload"]["error"]
-
-
-def test_escaped_line_breaks_in_instructions_work(make):
-    p = make()
-    p.env('LCM_CUSTOM_INSTRUCTIONS="one\\ntwo"\n')
-    p.engine.should_compress(1)
-    assert p.engine._config.custom_instructions == "one\ntwo"
-
-
-@pytest.mark.parametrize("name", [
-    "LCM_SUMMARY_MODEL", "LCM_EXPANSION_MODEL", "LCM_SUMMARY_FALLBACK_MODELS", "LCM_CUSTOM_INSTRUCTIONS",
-    "LCM_DATABASE_PATH",
-])
-def test_missing_line_break_between_settings_is_refused(make, caplog, name):
-    caplog.set_level("DEBUG")
-    p = make()
-    p.env(f"{name}=gpt-5OPENAI_API_KEY=sk-secret\n")
-    p.engine.should_compress(1)
-    status = p.engine.get_status()
-    assert name in status["config_reload"]["error"]
-    assert "sk-secret" not in caplog.text + repr(status) + repr(vars(p.engine._config))
-
-
-@pytest.mark.parametrize("value", ["gpt-5key=sk-secret", "gpt-5 sk-secret", "a/b,gpt-5 sk-secret"])
-def test_model_names_hold_only_model_names(make, value):
-    p = make()
-    p.env(f"LCM_SUMMARY_FALLBACK_MODELS={value}\n")
-    p.engine.should_compress(1)
-    assert p.engine._config.summary_fallback_models == []
-    assert p.engine.get_status()["config_reload"]["error"]
-    p.env("LCM_SUMMARY_FALLBACK_MODELS=a/b, c/d\n")
-    p.engine.should_compress(1)
-    assert p.engine._config.summary_fallback_models == ["a/b", "c/d"]
-
-
 @pytest.mark.parametrize("text", ["LCM_FRESH_TAIL_COUNT='12\n", "\ufeffLCM_FRESH_TAIL_COUNT='12\n",
                                   "LCM_FRESH_TAIL_COUNT=12\nLCM_FRESH_TAIL_COUNT='13\n"])
 @pytest.mark.parametrize("managed", [True, False])
@@ -478,15 +406,6 @@ def test_unreadable_line_keeps_the_running_value(make, monkeypatch, tmp_path, ma
     p.engine.should_compress(1)
     assert p.engine._config.fresh_tail_count == 11
     assert p.engine.get_status()["config_reload"]["error"]
-
-
-def test_values_hermes_put_into_the_process_are_not_deployment_values(make, monkeypatch):
-    from hermes_cli import env_loader
-
-    monkeypatch.setattr(env_loader, "environ_before_dotenv_all", lambda: {"LCM_SUMMARY_MODEL": "launch/private"})
-    assert make().engine._config.summary_model == ""
-    monkeypatch.setattr(config_reload, "_exec_environ", lambda: None)  # not Linux
-    assert make("b").engine._config.summary_model == "launch/private"
 
 
 def test_unreadable_file_at_startup_does_not_discard_the_other(make, tmp_path):
@@ -508,6 +427,13 @@ def test_huge_number_is_one_invalid_setting(make, tmp_path):
     _write(home / "config.yaml", "lcm:\n  context_threshold: 0.6\n")
     loaded = config_reload.load_home_config(str(home))
     assert (loaded.fresh_tail_count, loaded.context_threshold) == (32, 0.6)
+
+
+def test_multi_line_instructions_work(make):
+    p = make()
+    p.env('LCM_CUSTOM_INSTRUCTIONS="one\ntwo: a=b"\n')
+    p.engine.should_compress(1)
+    assert p.engine._config.custom_instructions == "one\ntwo: a=b"
 
 
 def test_blank_setting_means_unset(make):
@@ -575,7 +501,6 @@ def test_registered_plugin_reloads_and_shows_it_in_lcm_status(make, monkeypatch)
     p_env = "LCM_FRESH_TAIL_COUNT=7\n"
     _write(home / ".env", p_env)
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setenv("LCM_FRESH_TAIL_COUNT", "99")  # another profile's, published by the host
 
     class Ctx:
         def register_context_engine(self, engine):

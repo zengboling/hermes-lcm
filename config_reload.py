@@ -47,9 +47,6 @@ _MUST_BE_POSITIVE = frozenset({"context_threshold", "leaf_chunk_tokens", "summar
 # A file changed this recently may still be being written; look again next time.
 _SETTLE_SECONDS = 1.0
 _ENV_LINE = re.compile(r"^[ \t]*(?:export[ \t]+)?['\"]?(LCM_[A-Z0-9_]+)['\"]?[ \t]*=", re.MULTILINE)
-# ``LCM_X=valueOPENAI_API_KEY=...``: the line break between two settings is missing.
-_JOINED_SETTING = re.compile(r"[A-Z][A-Z0-9]*_[A-Z0-9_]*\s*=")
-_MODEL_KEYS = frozenset({"LCM_SUMMARY_MODEL", "LCM_EXPANSION_MODEL", "LCM_SUMMARY_FALLBACK_MODELS"})
 _LABELS = {"env": ".env", "managed_env": "managed .env", "config_yaml": "config.yaml"}
 
 
@@ -105,28 +102,11 @@ def _still_settling(home: str) -> bool:
     return False
 
 
-def _exec_environ() -> dict[str, str] | None:
-    """The environment this process was started with; None where the OS hides it."""
-    try:
-        raw = Path("/proc/self/environ").read_bytes()
-    except OSError:
-        return None
-    return dict(item.split("=", 1) for item in os.fsdecode(raw).split("\0") if "=" in item)
-
-
 def _deployment_env() -> dict[str, str]:
-    """``LCM_*`` from systemd or docker, without what Hermes itself put into the process.
-
-    Hermes publishes the launch profile's ``.env`` and top-level ``config.yaml``
-    values; neither may reach another profile.
-    """
+    """``LCM_*`` from systemd or docker, without what any ``.env`` put into the process."""
     from hermes_cli.env_loader import environ_before_dotenv_all
 
-    started = _exec_environ()
-    return {
-        k: v for k, v in environ_before_dotenv_all().items()
-        if k.startswith("LCM_") and (started is None or started.get(k) == v)
-    }
+    return {k: v for k, v in environ_before_dotenv_all().items() if k.startswith("LCM_")}
 
 
 def _usable_yaml(data: bytes | None, problems: list[str]) -> dict[str, Any]:
@@ -166,22 +146,16 @@ def _usable_yaml(data: bytes | None, problems: list[str]) -> dict[str, Any]:
 
 
 def _misread_settings(data: bytes | None, values: dict[str, str]) -> dict[str, str]:
-    """``LCM_*`` settings of one ``.env`` that the parser skipped or read past their line."""
+    """``LCM_*`` settings of one ``.env`` that the parser skipped."""
     from hermes_cli.dotenv_parser import decode_dotenv_bytes, parse_dotenv_bindings_text
 
     text = decode_dotenv_bytes(data or b"")
-    bindings = [b for b in parse_dotenv_bindings_text(text) if b.key and not b.error]
-    parsed = Counter(b.key for b in bindings)
-    misread = {
+    parsed = Counter(b.key for b in parse_dotenv_bindings_text(text) if b.key and not b.error)
+    return {
         name: "cannot be read; check the quotes in this file"
         for name, lines in Counter(_ENV_LINE.findall(text)).items()
         if lines > parsed[name] or name not in values
     }
-    for b in bindings:
-        # An unclosed quote swallows the next lines, which can hold credentials.
-        if b.key.startswith("LCM_") and len(b.original.string.strip().splitlines()) > 1:
-            misread[b.key] = "must be on one line; check its quotes"
-    return misread
 
 
 def _usable_env(home: str, files: _Files, problems: list[str]) -> dict[str, str]:
@@ -192,13 +166,6 @@ def _usable_env(home: str, files: _Files, problems: list[str]) -> dict[str, str]
         misread = _misread_settings(getattr(files, name), values)
         problems.extend(f"{key} in {_LABELS[name]} {why}" for key, why in sorted(misread.items()))
         env.update((k, v) for k, v in values.items() if k.startswith("LCM_") and k not in misread)
-    for name, value in list(env.items()):
-        if _JOINED_SETTING.search(value) or (name in _MODEL_KEYS and "=" in value):
-            problems.append(f"{name} contains another setting; check the line breaks")
-            del env[name]
-        elif name in _MODEL_KEYS and any(re.search(r"\s", part.strip()) for part in value.split(",")):
-            problems.append(f"{name} contains a space inside a model name")
-            del env[name]
     for spec in ENV_FIELD_SPECS:
         raw = env.get(spec.env_key)
         if raw is None or spec.name not in HOT_FIELDS or spec.py_type is str:
