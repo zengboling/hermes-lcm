@@ -14,7 +14,7 @@ MAIN = "main-model"
 AUX = "aux-model"
 
 
-def _host_module(fail: set[str], calls: list[str]) -> ModuleType:
+def _host_module(fail: set[str], calls: list[str], aux: str = AUX) -> ModuleType:
     """A host compressor with the real one's retry, cooldown and pin semantics."""
     pin: contextvars.ContextVar = contextvars.ContextVar("test_pin", default=None)
 
@@ -32,6 +32,7 @@ def _host_module(fail: set[str], calls: list[str]) -> ModuleType:
             self._summary_failure_cooldown_until = 0.0
             self._summary_model_fallen_back = False
             self._last_summary_error = None
+            self._last_aux_model_failure_model = None
 
         def _generate_summary(self, turns, focus_topic=None, memory_context="", bypass_cooldown=False):
             if time.monotonic() < self._summary_failure_cooldown_until and not bypass_cooldown:
@@ -41,7 +42,7 @@ def _host_module(fail: set[str], calls: list[str]) -> ModuleType:
             if route:
                 model = "/".join(filter(None, (route.get("provider"), route["model"])))
             else:
-                model = MAIN if self._summary_model_fallen_back else AUX
+                model = MAIN if self._summary_model_fallen_back else aux
             calls.append(model)
             if model not in fail:
                 self._summary_failure_cooldown_until = 0.0
@@ -50,6 +51,7 @@ def _host_module(fail: set[str], calls: list[str]) -> ModuleType:
                 return f"summary by {model}"
             if model != MAIN and not self._summary_model_fallen_back:
                 self._summary_model_fallen_back = True
+                self._last_aux_model_failure_model = model
                 return self._generate_summary(turns, focus_topic=focus_topic, memory_context=memory_context)
             self._summary_failure_cooldown_until = time.monotonic() + 60
             self._last_summary_error = "flagged for possible cybersecurity risk"
@@ -73,9 +75,9 @@ class _Owner:
 def build(tmp_path, monkeypatch):
     engines = []
 
-    def _build(fail, fallbacks=("backup-a", "backup-b"), strip=()):
+    def _build(fail, fallbacks=("backup-a", "backup-b"), strip=(), aux=AUX):
         calls: list[str] = []
-        module = _host_module(set(fail), calls)
+        module = _host_module(set(fail), calls, aux)
         for name in strip:
             delattr(module, name)
         monkeypatch.setitem(sys.modules, "agent", sys.modules.get("agent") or ModuleType("agent"))
@@ -157,6 +159,52 @@ def test_failed_fallbacks_leave_the_host_failure_state_alone(build, monkeypatch)
     assert calls == [AUX, MAIN, "backup-a"]
     assert compressor._last_summary_network_failure is False
     assert compressor._last_summary_error == "flagged for possible cybersecurity risk"
+
+
+def test_fallback_failure_does_not_retry_an_unlatched_main_model(build):
+    """Auxiliary and main are the same model, so the host never set its latch."""
+    compressor, calls = build(fail=[MAIN, "backup-a", "backup-b"], aux=MAIN)
+    assert compressor._generate_summary([]) is None
+    assert calls == [MAIN, "backup-a", "backup-b"]
+    assert compressor._summary_model_fallen_back is False
+
+
+def test_fallback_success_is_not_reported_as_the_main_model(build):
+    compressor, _ = build(fail=[AUX, MAIN])
+    assert compressor._generate_summary([])
+    assert compressor._last_aux_model_failure_model is None
+    compressor, _ = build(fail=[AUX])
+    assert compressor._generate_summary([])
+    assert compressor._last_aux_model_failure_model == AUX  # the main model did write this one
+
+
+@pytest.mark.parametrize("current", [True, False], ids=["owner", "superseded"])
+def test_cancelled_fallback_restores_state_only_for_the_owning_attempt(build, monkeypatch, current):
+    compressor, calls = build(fail=[MAIN, "backup-a"], aux=MAIN)
+    host_generate = type(compressor)._generate_summary
+
+    class Cancelled(BaseException):
+        pass
+
+    def generate(self, turns, focus_topic=None, memory_context="", bypass_cooldown=False):
+        if calls and calls[-1] == "backup-a":
+            raise Cancelled
+        summary = host_generate(self, turns, focus_topic, memory_context, bypass_cooldown)
+        if calls[-1] == "backup-a":
+            self._last_summary_network_failure = True
+        return summary
+
+    ownership = ModuleType("agent.conversation_compression")
+    ownership._caller_attempt_is_current = lambda _compressor: current
+    monkeypatch.setitem(sys.modules, "agent.conversation_compression", ownership)
+    compressor._last_summary_network_failure = False
+    monkeypatch.setattr(type(compressor), "_generate_summary", generate)
+    del compressor._generate_summary
+    LCMEngine._install_summary_fallback_models(_Owner(["backup-a", "backup-b"]), compressor)
+    with pytest.raises(Cancelled):
+        compressor._generate_summary([])
+    assert compressor._last_summary_network_failure is not current
+    assert compressor._summary_model_fallen_back is not current
 
 
 def test_cancellation_is_not_retried(build, monkeypatch):

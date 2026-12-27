@@ -32,6 +32,15 @@ _IN_SUMMARY_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
 )
 
 
+def _summary_attempt_is_current(compressor: Any) -> bool:
+    """False when the host has already started a newer attempt on this compressor."""
+    try:
+        check = getattr(importlib.import_module("agent.conversation_compression"), "_caller_attempt_is_current", None)
+    except ImportError:
+        return True
+    return bool(check(compressor)) if callable(check) else True
+
+
 class BypassMixin:
     def _bypasses_lcm_context_management(self) -> bool:
         """Return True when this binding must not write/manage LCM state.
@@ -235,23 +244,31 @@ class BypassMixin:
                     for name, value in vars(compressor).items()
                     if name.startswith("_last_summary_") or name == "_summary_model_fallen_back"
                 }
-                for route in routes:
-                    logger.warning(
-                        "LCM host summary failed for %s (%s); trying summary fallback model %s",
-                        self._bypass_lcm_session_id(),
-                        getattr(compressor, "_last_summary_error", None) or "no summary",
-                        route["model"],
-                    )
-                    # Already spent on this window: without the latch, a failed
-                    # fallback would retry the main model before the next one.
-                    compressor._summary_model_fallen_back = True
-                    with pin_route(route):
-                        summary = generate(turns, *args, **kwargs)
-                    if summary:
-                        logger.info("LCM host summary written by fallback model %s", route["model"])
-                        return summary
-                vars(compressor).update(host_failure)
-                return None
+                try:
+                    for route in routes:
+                        logger.warning(
+                            "LCM host summary failed for %s (%s); trying summary fallback model %s",
+                            self._bypass_lcm_session_id(),
+                            getattr(compressor, "_last_summary_error", None) or "no summary",
+                            route["model"],
+                        )
+                        # Already spent on this window: without the latch, a failed
+                        # fallback would retry the main model before the next one.
+                        compressor._summary_model_fallen_back = True
+                        with pin_route(route):
+                            summary = generate(turns, *args, **kwargs)
+                        if summary:
+                            logger.info("LCM host summary written by fallback model %s", route["model"])
+                            # The host would tell the user its main model wrote this.
+                            compressor._last_aux_model_failure_error = None
+                            compressor._last_aux_model_failure_model = None
+                            return summary
+                    return None
+                finally:
+                    # Also on cancellation, which is a BaseException. A superseded
+                    # attempt must not overwrite the state of the one that replaced it.
+                    if not summary and _summary_attempt_is_current(compressor):
+                        vars(compressor).update(host_failure)
             finally:
                 _IN_SUMMARY_CALL.reset(token)
 
