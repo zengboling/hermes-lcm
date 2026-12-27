@@ -52,6 +52,11 @@ class CompactionMixin:
             maybe_reclassify()
 
     def should_compress(self, prompt_tokens: int = None) -> bool:
+        self._refresh_config()
+        self._config_gate_passed = self._should_compress(prompt_tokens)
+        return self._config_gate_passed
+
+    def _should_compress(self, prompt_tokens: int = None) -> bool:
         if self._bypasses_lcm_context_management():
             if self._compression_boundary_cooldown_active():
                 return False
@@ -83,7 +88,9 @@ class CompactionMixin:
     def should_compress_preflight(self, messages):
         """Pre-flight check — also ingests messages into the store."""
         self._discard_session_end_handoff()
-        if not self._should_compress_preflight(messages):
+        self._refresh_config()
+        self._config_gate_passed = bool(self._should_compress_preflight(messages))
+        if not self._config_gate_passed:
             return False
         self._arm_session_end_preflight(messages)
         return True
@@ -417,6 +424,7 @@ class CompactionMixin:
                  force: bool = False) -> List[Dict[str, Any]]:
         """Run compaction and leave a terminal public status on every failure."""
         self._last_compression_made_progress = False
+        self._begin_compaction_config()
         try:
             self._compress_boundary_marker = None
             result = self._compress_impl(
@@ -434,6 +442,8 @@ class CompactionMixin:
             self._last_compression_status = "error"
             self._last_compression_noop_reason = ""
             raise
+        finally:
+            self._end_compaction_config()
 
     def _remember_compress_boundary(
         self,

@@ -45,6 +45,17 @@ def _summary_attempt_is_current(engine: Any) -> bool:
     return bool(check(engine)) if callable(check) else True
 
 
+def _summary_fallback_routes(config: Any) -> list[dict[str, str]]:
+    routes = []
+    for value in config.summary_fallback_models or []:
+        route = parse_lcm_model_override(value)
+        if route.model:
+            routes.append(
+                {"provider": route.provider, "model": route.model} if route.provider else {"model": route.model}
+            )
+    return routes
+
+
 class BypassMixin:
     def _bypasses_lcm_context_management(self) -> bool:
         """Return True when this binding must not write/manage LCM state.
@@ -210,16 +221,9 @@ class BypassMixin:
         static fallback. Once the host has given up, try each configured model
         through its pinned-route hook. Hosts without that hook are left alone.
         """
-        routes = []
-        for value in self._config.summary_fallback_models or []:
-            route = parse_lcm_model_override(value)
-            if route.model:
-                routes.append(
-                    {"provider": route.provider, "model": route.model} if route.provider else {"model": route.model}
-                )
         generate = getattr(compressor, "_generate_summary", None)
         pin_route = getattr(importlib.import_module("agent.context_compressor"), "pin_summary_route", None)
-        if not routes or not callable(generate) or not callable(pin_route):
+        if not callable(generate) or not callable(pin_route):
             return
         try:
             if "bypass_cooldown" not in inspect.signature(generate).parameters:
@@ -228,7 +232,9 @@ class BypassMixin:
             return
 
         def generate_with_fallback(turns: List[Dict[str, Any]], *args: Any, **kwargs: Any) -> Optional[str]:
-            if _IN_SUMMARY_CALL.get():
+            # Read per call: the list can change while this compressor lives.
+            routes = [] if _IN_SUMMARY_CALL.get() else _summary_fallback_routes(self._config)
+            if not routes:
                 return generate(turns, *args, **kwargs)
             cooling_down = not kwargs.get("bypass_cooldown") and time.monotonic() < (
                 getattr(compressor, "_summary_failure_cooldown_until", 0.0) or 0.0

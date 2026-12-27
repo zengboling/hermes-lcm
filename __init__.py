@@ -392,7 +392,7 @@ def _make_command_handler(handle_lcm_command, engine, resolve_active_lcm_engine)
 
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
-    from .config import LCMConfig
+    from .config_reload import load_home_config
     from .engine import LCMEngine, resolve_active_lcm_engine
     from .schemas import (
         is_tool_enabled,
@@ -413,8 +413,6 @@ def register(ctx):
         LCM_DOCTOR,
     )
 
-    config = LCMConfig.from_env()
-
     # Resolve hermes_home for profile-scoped storage
     hermes_home = ""
     try:
@@ -424,7 +422,8 @@ def register(ctx):
         import os
         hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 
-    engine = LCMEngine(config=config, hermes_home=hermes_home)
+    engine = LCMEngine(config=load_home_config(hermes_home), hermes_home=hermes_home)
+    engine.enable_config_reload()
 
     # Register as the context engine (replaces ContextCompressor)
     ctx.register_context_engine(engine)

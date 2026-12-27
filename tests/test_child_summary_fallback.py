@@ -262,8 +262,20 @@ def test_cancellation_is_not_retried(build, monkeypatch):
 
 
 @pytest.mark.parametrize("options", [{"fallbacks": ()}, {"strip": ("pin_summary_route",)}])
-def test_without_fallbacks_or_host_support_nothing_is_wrapped(build, options):
+def test_without_fallbacks_or_host_support_the_host_result_stands(build, options):
     compressor, calls = build(fail=[AUX, MAIN], **options)
-    assert "_generate_summary" not in vars(compressor)
     assert compressor._generate_summary([]) is None
     assert calls == [AUX, MAIN]
+    assert compressor._last_summary_error
+
+
+def test_fallbacks_added_or_replaced_later_reach_a_live_compressor(monkeypatch):
+    calls: list[str] = []
+    module = _host_module({AUX, MAIN}, calls)
+    monkeypatch.setitem(sys.modules, "agent.context_compressor", module)
+    owner, compressor = _Owner([]), module.ContextCompressor()
+    LCMEngine._install_summary_fallback_models(owner, compressor)
+    assert compressor._generate_summary([]) is None
+    for name in ("backup-a", "backup-b"):
+        owner._config = LCMConfig(summary_fallback_models=[name])
+        assert compressor._generate_summary([], bypass_cooldown=True) == f"summary by {name}"

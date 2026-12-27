@@ -1,6 +1,8 @@
 """LCM configuration with defaults and env var overrides."""
 import logging
 import os
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -12,6 +14,18 @@ except Exception:  # pragma: no cover - optional fallback for minimal installs
 
 
 logger = logging.getLogger(__name__)
+
+# (environment, parsed config.yaml) that ``from_env`` reads instead of this
+# process's own. One gateway serves many profiles, so ``os.environ`` cannot
+# answer for a particular one.
+_CONFIG_SOURCE: ContextVar[tuple[Mapping[str, str], dict[str, Any]] | None] = ContextVar(
+    "hermes_lcm_config_source", default=None
+)
+
+
+def _env() -> Mapping[str, str]:
+    source = _CONFIG_SOURCE.get()
+    return os.environ if source is None else source[0]
 
 
 def _parse_pattern_list(raw: str) -> list[str]:
@@ -68,7 +82,7 @@ def _parse_arm_weights(raw: str, defaults: dict[str, float]) -> dict[str, float]
 
 
 def _parse_int_env(key: str, default: int) -> int:
-    raw = os.environ.get(key)
+    raw = _env().get(key)
     if raw is None:
         return default
     try:
@@ -78,7 +92,7 @@ def _parse_int_env(key: str, default: int) -> int:
 
 
 def _parse_float_env(key: str, default: float) -> float:
-    raw = os.environ.get(key)
+    raw = _env().get(key)
     if raw is None:
         return default
     try:
@@ -88,7 +102,7 @@ def _parse_float_env(key: str, default: float) -> float:
 
 
 def _parse_bool_env(key: str, default: bool) -> bool:
-    raw = os.environ.get(key)
+    raw = _env().get(key)
     if raw is None:
         return default
     normalized = raw.strip().lower()
@@ -100,7 +114,7 @@ def _parse_bool_env(key: str, default: bool) -> bool:
 
 
 def _parse_str_env(key: str, default):
-    return os.environ.get(key, default)
+    return _env().get(key, default)
 
 
 def _parse_int_env_with_source(
@@ -109,7 +123,7 @@ def _parse_int_env_with_source(
     *,
     default_source: str = "default",
 ) -> tuple[int, str, str | None]:
-    raw = os.environ.get(key)
+    raw = _env().get(key)
     if raw is None:
         return default, default_source, None
     try:
@@ -124,7 +138,7 @@ def _parse_float_env_with_source(
     *,
     default_source: str = "default",
 ) -> tuple[float, str, str | None]:
-    raw = os.environ.get(key)
+    raw = _env().get(key)
     if raw is None:
         return default, default_source, None
     try:
@@ -155,6 +169,9 @@ def _hermes_config_path() -> Path:
 
 
 def _load_hermes_config_yaml() -> dict[str, Any]:
+    source = _CONFIG_SOURCE.get()
+    if source is not None:
+        return source[1]
     cfg_path = _hermes_config_path()
     try:
         text = cfg_path.read_text()
@@ -777,6 +794,15 @@ class LCMConfig:
     ignored_config_yaml_lcm_keys: list[str] = field(default_factory=list)
 
     @classmethod
+    def from_sources(cls, env: Mapping[str, str], config_yaml: dict[str, Any]) -> "LCMConfig":
+        """``from_env`` over an explicit environment and parsed ``config.yaml``."""
+        token = _CONFIG_SOURCE.set((env, config_yaml))
+        try:
+            return cls.from_env()
+        finally:
+            _CONFIG_SOURCE.reset(token)
+
+    @classmethod
     def from_env(cls) -> "LCMConfig":
         """Build config from environment variables (LCM_ prefix)."""
         c = cls()
@@ -849,38 +875,38 @@ class LCMConfig:
             setattr(c, spec.name, parser(spec.env_key, getattr(c, spec.name)))
 
         # Pattern-list overrides carry a source sidecar and stay explicit.
-        raw_sensitive_patterns = os.environ.get("LCM_SENSITIVE_PATTERNS")
+        raw_sensitive_patterns = _env().get("LCM_SENSITIVE_PATTERNS")
         if raw_sensitive_patterns is not None:
             c.sensitive_patterns = _parse_pattern_list(raw_sensitive_patterns)
             c.sensitive_patterns_source = "env"
-        raw_summary_fallback_models = os.environ.get("LCM_SUMMARY_FALLBACK_MODELS")
+        raw_summary_fallback_models = _env().get("LCM_SUMMARY_FALLBACK_MODELS")
         if raw_summary_fallback_models is not None:
             c.summary_fallback_models = _parse_pattern_list(raw_summary_fallback_models)
 
-        raw_max_age = os.environ.get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
+        raw_max_age = _env().get("LCM_EMPTY_LIFECYCLE_GC_MAX_AGE_HOURS")
         if raw_max_age is not None:
             try:
                 c.empty_lifecycle_gc_max_age_hours = float(raw_max_age)
             except (TypeError, ValueError):
                 pass
 
-        raw_arm_weights = os.environ.get("LCM_RECALL_ARM_WEIGHTS")
+        raw_arm_weights = _env().get("LCM_RECALL_ARM_WEIGHTS")
         if raw_arm_weights is not None:
             c.recall_arm_weights = _parse_arm_weights(
                 raw_arm_weights, _DEFAULT_RECALL_ARM_WEIGHTS
             )
 
-        raw_ignore = os.environ.get("LCM_IGNORE_SESSION_PATTERNS")
+        raw_ignore = _env().get("LCM_IGNORE_SESSION_PATTERNS")
         if raw_ignore is not None:
             c.ignore_session_patterns = _parse_pattern_list(raw_ignore)
             c.ignore_session_patterns_source = "env"
 
-        raw_stateless = os.environ.get("LCM_STATELESS_SESSION_PATTERNS")
+        raw_stateless = _env().get("LCM_STATELESS_SESSION_PATTERNS")
         if raw_stateless is not None:
             c.stateless_session_patterns = _parse_pattern_list(raw_stateless)
             c.stateless_session_patterns_source = "env"
 
-        raw_ignore_messages = os.environ.get("LCM_IGNORE_MESSAGE_PATTERNS")
+        raw_ignore_messages = _env().get("LCM_IGNORE_MESSAGE_PATTERNS")
         if raw_ignore_messages is not None:
             c.ignore_message_patterns = _parse_pattern_list(raw_ignore_messages)
             c.ignore_message_patterns_source = "env"
