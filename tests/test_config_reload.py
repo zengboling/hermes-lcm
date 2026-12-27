@@ -102,7 +102,7 @@ def test_invalid_edit_keeps_running_settings_and_logs_once(make, caplog, env, ya
     p.engine.should_compress(1)
     p.engine.should_compress(1)
     assert p.engine._config is before and p.engine.threshold_tokens == 80_000
-    assert caplog.text.count("not applied") == 1
+    assert caplog.text.count("no edit is applied") == 1
     assert p.engine.get_status()["config_reload"]["error"]
     p.env("LCM_FRESH_TAIL_COUNT=9\n")
     p.yaml("lcm:\n  context_threshold: 0.6\n")
@@ -248,7 +248,7 @@ def test_agent_created_while_a_file_is_broken_runs_on_the_same_settings(make, ca
         engine.should_compress(1)
         assert (engine._config.fresh_tail_count, engine.threshold_tokens) == (7, 80_000)
         assert engine.get_status()["config_reload"]["error"]
-    assert caplog.text.count("not applied") == 1
+    assert caplog.text.count("no edit is applied") == 1
 
 
 def test_restored_file_clears_the_error(make, caplog):
@@ -303,6 +303,7 @@ def test_deployment_and_managed_values(make, monkeypatch, tmp_path):
     _write(managed / ".env", "LCM_FRESH_TAIL_COUNT=11\n")
     monkeypatch.setenv("HERMES_MANAGED_DIR", str(managed))
     monkeypatch.setattr(env_loader, "environ_before_dotenv_all", lambda: {"LCM_LEAF_CHUNK_TOKENS": "777"})
+    monkeypatch.setattr(config_reload, "_exec_environ", lambda: {"LCM_LEAF_CHUNK_TOKENS": "777"})
     p = make()
     p.engine.should_compress(1)
     assert (p.engine._config.fresh_tail_count, p.engine._config.leaf_chunk_tokens) == (11, 777)
@@ -343,9 +344,9 @@ def test_edit_during_the_read_is_not_adopted(make, monkeypatch):
     p.engine.should_compress(1)
     parse = config_reload._parse
 
-    def racing(home, files):
+    def racing(home, files, unreadable):
         p.env("LCM_FRESH_TAIL_COUNT=6\n")
-        return parse(home, files)
+        return parse(home, files, unreadable)
 
     p.env("LCM_FRESH_TAIL_COUNT=5\n")
     monkeypatch.setattr(config_reload, "_parse", racing)
@@ -387,13 +388,18 @@ def test_helpers_and_child_compressor_follow_the_edit(make):
     p.engine.should_compress(1)
     p.engine._host_fallback_compressor = child = Child()
     p.yaml("lcm:\n  context_threshold: 0.6\n")
-    p.env("LCM_SUMMARY_MODEL=new\nLCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD=9\nLCM_SUMMARY_SPEND_MAX_CALLS=77\n")
+    p.env("LCM_SUMMARY_MODEL=new\nLCM_SUMMARY_CIRCUIT_BREAKER_FAILURE_THRESHOLD=9\nLCM_SUMMARY_SPEND_MAX_CALLS=77\n"
+          "LCM_SUMMARY_CIRCUIT_BREAKER_COOLDOWN_SECONDS=71\nLCM_SUMMARY_SPEND_WINDOW_SECONDS=72\n"
+          "LCM_SUMMARY_SPEND_BACKOFF_SECONDS=73\n")
     p.engine.should_compress(1)
     assert p.engine._host_fallback_compressor is child
     assert (child._config_threshold_percent, child.summary_model) == (0.6, "new")
     assert (child._summary_model_fallen_back, child._previous_summary) == (False, "kept")
     assert p.engine._summary_circuit_breaker.failure_threshold == 9
-    assert p.engine._summary_spend_guard.max_calls == 77
+    assert p.engine._summary_circuit_breaker.cooldown_seconds == 71
+    guard = p.engine._summary_spend_guard
+    assert (guard.max_calls, guard.window_seconds, guard.backoff_seconds) == (77, 72, 73)
+    assert p.engine.summary_model == "new"
 
 
 def test_same_threshold_from_another_source_is_rederived(make):
@@ -412,6 +418,179 @@ def test_window_set_by_the_host_survives_a_reload(make):
     p.yaml("lcm:\n  context_threshold: 0.6\n")
     p.engine.should_compress(1)
     assert (p.engine.context_length, p.engine.threshold_tokens) == (50_000, 30_000)
+
+
+@pytest.mark.parametrize("line", ["OPENAI_API_KEY = sk-secret", "my-api.key=sk-secret", "'K'=sk-secret", "sk-secret"])
+def test_instructions_never_swallow_other_lines(make, line):
+    p = make()
+    p.env(f'LCM_CUSTOM_INSTRUCTIONS="be brief\n{line}\n# note"\n')
+    p.engine.should_compress(1)
+    assert p.engine._config.custom_instructions == ""
+    assert "one line" in p.engine.get_status()["config_reload"]["error"]
+
+
+def test_escaped_line_breaks_in_instructions_work(make):
+    p = make()
+    p.env('LCM_CUSTOM_INSTRUCTIONS="one\\ntwo"\n')
+    p.engine.should_compress(1)
+    assert p.engine._config.custom_instructions == "one\ntwo"
+
+
+@pytest.mark.parametrize("name", [
+    "LCM_SUMMARY_MODEL", "LCM_EXPANSION_MODEL", "LCM_SUMMARY_FALLBACK_MODELS", "LCM_CUSTOM_INSTRUCTIONS",
+    "LCM_DATABASE_PATH",
+])
+def test_missing_line_break_between_settings_is_refused(make, caplog, name):
+    caplog.set_level("DEBUG")
+    p = make()
+    p.env(f"{name}=gpt-5OPENAI_API_KEY=sk-secret\n")
+    p.engine.should_compress(1)
+    status = p.engine.get_status()
+    assert name in status["config_reload"]["error"]
+    assert "sk-secret" not in caplog.text + repr(status) + repr(vars(p.engine._config))
+
+
+@pytest.mark.parametrize("value", ["gpt-5key=sk-secret", "gpt-5 sk-secret", "a/b,gpt-5 sk-secret"])
+def test_model_names_hold_only_model_names(make, value):
+    p = make()
+    p.env(f"LCM_SUMMARY_FALLBACK_MODELS={value}\n")
+    p.engine.should_compress(1)
+    assert p.engine._config.summary_fallback_models == []
+    assert p.engine.get_status()["config_reload"]["error"]
+    p.env("LCM_SUMMARY_FALLBACK_MODELS=a/b, c/d\n")
+    p.engine.should_compress(1)
+    assert p.engine._config.summary_fallback_models == ["a/b", "c/d"]
+
+
+@pytest.mark.parametrize("text", ["LCM_FRESH_TAIL_COUNT='12\n", "\ufeffLCM_FRESH_TAIL_COUNT='12\n",
+                                  "LCM_FRESH_TAIL_COUNT=12\nLCM_FRESH_TAIL_COUNT='13\n"])
+@pytest.mark.parametrize("managed", [True, False])
+def test_unreadable_line_keeps_the_running_value(make, monkeypatch, tmp_path, managed, text):
+    folder = tmp_path / "managed"
+    folder.mkdir()
+    monkeypatch.setenv("HERMES_MANAGED_DIR", str(folder))
+    _write(folder / ".env", "OTHER=1\n")
+    p = make()
+    target = folder / ".env" if managed else p.home / ".env"
+    _write(target, "LCM_FRESH_TAIL_COUNT=11\n")
+    p.engine.should_compress(1)
+    _write(target, text)
+    p.engine.should_compress(1)
+    assert p.engine._config.fresh_tail_count == 11
+    assert p.engine.get_status()["config_reload"]["error"]
+
+
+def test_values_hermes_put_into_the_process_are_not_deployment_values(make, monkeypatch):
+    from hermes_cli import env_loader
+
+    monkeypatch.setattr(env_loader, "environ_before_dotenv_all", lambda: {"LCM_SUMMARY_MODEL": "launch/private"})
+    assert make().engine._config.summary_model == ""
+    monkeypatch.setattr(config_reload, "_exec_environ", lambda: None)  # not Linux
+    assert make("b").engine._config.summary_model == "launch/private"
+
+
+def test_unreadable_file_at_startup_does_not_discard_the_other(make, tmp_path):
+    home = tmp_path / "x"
+    (home / "config.yaml").mkdir(parents=True)
+    _write(home / ".env", "LCM_DATABASE_PATH=/mine.db\n")
+    assert config_reload.load_home_config(str(home)).database_path == "/mine.db"
+    assert "config.yaml" in config_reload._home_config(str(home)).error
+    (home / "config.yaml").rmdir()
+    _write(home / "config.yaml", "lcm:\n  context_threshold: 0.6\n")
+    assert config_reload.load_home_config(str(home)).context_threshold == 0.6
+    assert not config_reload._home_config(str(home)).error
+
+
+def test_huge_number_is_one_invalid_setting(make, tmp_path):
+    home = tmp_path / "x"
+    home.mkdir()
+    _write(home / ".env", f"LCM_FRESH_TAIL_COUNT={'9' * 400}\n")
+    _write(home / "config.yaml", "lcm:\n  context_threshold: 0.6\n")
+    loaded = config_reload.load_home_config(str(home))
+    assert (loaded.fresh_tail_count, loaded.context_threshold) == (32, 0.6)
+
+
+def test_blank_setting_means_unset(make):
+    p = make()
+    p.env("LCM_LEAF_CHUNK_TOKENS=\nLCM_DYNAMIC_LEAF_CHUNK_ENABLED=\n")
+    p.yaml("lcm:\n  context_threshold: 0.5\n")
+    p.engine.should_compress(1)
+    assert p.engine.threshold_tokens == 50_000
+    assert p.engine._config.leaf_chunk_tokens == LCMConfig().leaf_chunk_tokens
+
+
+def test_every_refused_edit_is_logged(make, caplog):
+    p = make()
+    p.engine.should_compress(1)
+    _delete(p, ".env")
+    for count, threshold in enumerate(("0.8", "0.7", "0.6"), 1):
+        p.yaml(f"lcm:\n  context_threshold: {threshold}\n")
+        p.engine.should_compress(1)
+        p.engine.should_compress(1)
+        assert caplog.text.count("no edit is applied") == count
+    p.env("# nothing\n")
+    p.engine.should_compress(1)
+    assert p.engine.threshold_tokens == 60_000
+
+
+def test_zero_threshold_is_refused(make):
+    p = make()
+    p.yaml("lcm:\n  context_threshold: 0\n")
+    p.engine.should_compress(1)
+    assert p.engine.threshold_tokens == 80_000
+
+
+def test_other_spellings_of_a_home_share_its_settings(make, tmp_path):
+    p = make()
+    p.engine.should_compress(1)
+    p.yaml("lcm: [unclosed\n")
+    (tmp_path / "link").symlink_to(p.home)
+    for spelling in (f"{p.home}/", str(tmp_path / "link")):
+        assert config_reload.load_home_config(spelling).context_threshold == 0.8
+
+
+def test_engines_do_not_share_mutable_settings(make):
+    p = make()
+    p.env("LCM_SUMMARY_FALLBACK_MODELS=x/one\n")
+    one, two = p.engine.clone_for_agent(), p.engine.clone_for_agent()
+    one._config.summary_fallback_models.append("mine")
+    config_reload.load_home_config(str(p.home)).summary_fallback_models.append("mine")
+    assert two._config.summary_fallback_models == ["x/one"]
+    assert config_reload.load_home_config(str(p.home)).summary_fallback_models == ["x/one"]
+
+
+def test_registered_plugin_reloads_and_shows_it_in_lcm_status(make, monkeypatch):
+    import importlib
+    import importlib.util
+    import json
+    import sys
+
+    root = Path(config_reload.__file__).parent
+    name = "hermes_lcm_reload_register"
+    spec = importlib.util.spec_from_file_location(name, root / "__init__.py", submodule_search_locations=[str(root)])
+    plugin = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, plugin)
+    spec.loader.exec_module(plugin)
+    home = make().home
+    p_env = "LCM_FRESH_TAIL_COUNT=7\n"
+    _write(home / ".env", p_env)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setenv("LCM_FRESH_TAIL_COUNT", "99")  # another profile's, published by the host
+
+    class Ctx:
+        def register_context_engine(self, engine):
+            self.engine = engine
+
+    ctx = Ctx()
+    plugin.register(ctx)
+    lcm_status = importlib.import_module(f"{name}.tools").lcm_status
+    assert ctx.engine._config.fresh_tail_count == 7
+    _write(home / ".env", "LCM_FRESH_TAIL_COUNT=8\n")
+    agent = ctx.engine.clone_for_agent()
+    agent.on_session_start("s", hermes_home=str(home))
+    agent.should_compress(1)
+    assert agent._config.fresh_tail_count == 8
+    assert '"config_reload": {"enabled": true' in json.dumps(json.loads(lcm_status({}, engine=agent)))
 
 
 def test_manually_built_engine_never_reads_files(tmp_path):

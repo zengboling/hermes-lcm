@@ -75,8 +75,10 @@
       "imported_api": [
         "hermes_cli.auth.PROVIDER_REGISTRY",
         "hermes_cli.config.get_hermes_home",
+        "hermes_cli.dotenv_parser.decode_dotenv_bytes",
+        "hermes_cli.dotenv_parser.parse_dotenv_bindings_text",
         "hermes_cli.env_loader.environ_before_dotenv_all",
-        "hermes_cli.env_loader.resolve_home_dotenv",
+        "hermes_cli.env_loader.resolve_home_dotenv_layers",
         "hermes_cli.managed_scope.get_managed_dir",
         "hermes_cli.plugins.get_plugin_manager",
         "hermes_cli.runtime_provider._get_named_custom_provider"

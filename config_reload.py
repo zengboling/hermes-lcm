@@ -10,9 +10,11 @@ import copy
 import hashlib
 import logging
 import math
+import os
 import re
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -41,11 +43,14 @@ _THRESHOLD_FIELDS = frozenset({
 })
 _METADATA_FIELDS = frozenset({"config_sources", "config_source_warnings", "ignored_config_yaml_lcm_keys"})
 _BOOL_WORDS = frozenset({"1", "true", "yes", "on", "0", "false", "no", "off"})
-_MUST_BE_POSITIVE = frozenset({"leaf_chunk_tokens", "summary_timeout_ms", "expansion_timeout_ms"})
+_MUST_BE_POSITIVE = frozenset({"context_threshold", "leaf_chunk_tokens", "summary_timeout_ms", "expansion_timeout_ms"})
 # A file changed this recently may still be being written; look again next time.
 _SETTLE_SECONDS = 1.0
-_ENV_LINE = re.compile(rb"^[ \t]*(?:export[ \t]+)?(LCM_[A-Z0-9_]+)[ \t]*=", re.MULTILINE)
-_ASSIGNMENT = re.compile(r"\n\s*(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_LINE = re.compile(r"^[ \t]*(?:export[ \t]+)?['\"]?(LCM_[A-Z0-9_]+)['\"]?[ \t]*=", re.MULTILINE)
+# ``LCM_X=valueOPENAI_API_KEY=...``: the line break between two settings is missing.
+_JOINED_SETTING = re.compile(r"[A-Z][A-Z0-9]*_[A-Z0-9_]*\s*=")
+_MODEL_KEYS = frozenset({"LCM_SUMMARY_MODEL", "LCM_EXPANSION_MODEL", "LCM_SUMMARY_FALLBACK_MODELS"})
+_LABELS = {"env": ".env", "managed_env": "managed .env", "config_yaml": "config.yaml"}
 
 
 class _Files(NamedTuple):
@@ -76,8 +81,17 @@ def _read(path: Path | None) -> bytes | None:
     return data if data.strip() else None
 
 
-def _read_files(home: str) -> _Files:
-    return _Files(*(_read(path) for path in _paths(home)))
+def _read_files(home: str) -> tuple[_Files, list[str]]:
+    """The files, and which of them exist but cannot be read (given as absent)."""
+    found: list[bytes | None] = []
+    unreadable: list[str] = []
+    for name, path in zip(_Files._fields, _paths(home)):
+        try:
+            found.append(_read(path))
+        except OSError:
+            found.append(None)
+            unreadable.append(f"{_LABELS[name]} cannot be opened")
+    return _Files(*found), unreadable
 
 
 def _still_settling(home: str) -> bool:
@@ -91,11 +105,28 @@ def _still_settling(home: str) -> bool:
     return False
 
 
+def _exec_environ() -> dict[str, str] | None:
+    """The environment this process was started with; None where the OS hides it."""
+    try:
+        raw = Path("/proc/self/environ").read_bytes()
+    except OSError:
+        return None
+    return dict(item.split("=", 1) for item in os.fsdecode(raw).split("\0") if "=" in item)
+
+
 def _deployment_env() -> dict[str, str]:
-    """``LCM_*`` from systemd or docker, without what any ``.env`` put into the process."""
+    """``LCM_*`` from systemd or docker, without what Hermes itself put into the process.
+
+    Hermes publishes the launch profile's ``.env`` and top-level ``config.yaml``
+    values; neither may reach another profile.
+    """
     from hermes_cli.env_loader import environ_before_dotenv_all
 
-    return {k: v for k, v in environ_before_dotenv_all().items() if k.startswith("LCM_")}
+    started = _exec_environ()
+    return {
+        k: v for k, v in environ_before_dotenv_all().items()
+        if k.startswith("LCM_") and (started is None or started.get(k) == v)
+    }
 
 
 def _usable_yaml(data: bytes | None, problems: list[str]) -> dict[str, Any]:
@@ -125,33 +156,59 @@ def _usable_yaml(data: bytes | None, problems: list[str]) -> dict[str, Any]:
                 block = value
                 continue
             try:
-                float(value)
-            except (TypeError, ValueError):
+                valid = math.isfinite(float(value))
+            except (TypeError, ValueError, OverflowError):
+                valid = False
+            if not valid:
                 problems.append(f"config.yaml {'.'.join(path)} is not a number")
                 del block[key]
     return cfg
 
 
+def _misread_settings(data: bytes | None, values: dict[str, str]) -> dict[str, str]:
+    """``LCM_*`` settings of one ``.env`` that the parser skipped or read past their line."""
+    from hermes_cli.dotenv_parser import decode_dotenv_bytes, parse_dotenv_bindings_text
+
+    text = decode_dotenv_bytes(data or b"")
+    bindings = [b for b in parse_dotenv_bindings_text(text) if b.key and not b.error]
+    parsed = Counter(b.key for b in bindings)
+    misread = {
+        name: "cannot be read; check the quotes in this file"
+        for name, lines in Counter(_ENV_LINE.findall(text)).items()
+        if lines > parsed[name] or name not in values
+    }
+    for b in bindings:
+        # An unclosed quote swallows the next lines, which can hold credentials.
+        if b.key.startswith("LCM_") and len(b.original.string.strip().splitlines()) > 1:
+            misread[b.key] = "must be on one line; check its quotes"
+    return misread
+
+
 def _usable_env(home: str, files: _Files, problems: list[str]) -> dict[str, str]:
-    from hermes_cli.env_loader import resolve_home_dotenv
+    from hermes_cli.env_loader import resolve_home_dotenv_layers
 
     env = _deployment_env()
-    own = resolve_home_dotenv(Path(home), include_managed=False)
-    env.update((k, v) for k, v in resolve_home_dotenv(Path(home)).items() if k.startswith("LCM_"))
-    # An unclosed quote makes the parser skip lines or swallow the ones after it.
-    for name in sorted({m.decode() for m in _ENV_LINE.findall(files.env or b"")} - set(own)):
-        problems.append(f"{name} in .env cannot be read")
+    for name, values in zip(("env", "managed_env"), resolve_home_dotenv_layers(Path(home))):
+        misread = _misread_settings(getattr(files, name), values)
+        problems.extend(f"{key} in {_LABELS[name]} {why}" for key, why in sorted(misread.items()))
+        env.update((k, v) for k, v in values.items() if k.startswith("LCM_") and k not in misread)
     for name, value in list(env.items()):
-        if "\n" in value and (name != "LCM_CUSTOM_INSTRUCTIONS" or _ASSIGNMENT.search(value)):
-            problems.append(f"{name} spans several lines; check its quotes")
+        if _JOINED_SETTING.search(value) or (name in _MODEL_KEYS and "=" in value):
+            problems.append(f"{name} contains another setting; check the line breaks")
+            del env[name]
+        elif name in _MODEL_KEYS and any(re.search(r"\s", part.strip()) for part in value.split(",")):
+            problems.append(f"{name} contains a space inside a model name")
             del env[name]
     for spec in ENV_FIELD_SPECS:
         raw = env.get(spec.env_key)
         if raw is None or spec.name not in HOT_FIELDS or spec.py_type is str:
             continue
+        if not raw.strip():
+            del env[spec.env_key]  # blank means unset
+            continue
         try:
-            valid = raw.strip().lower() in _BOOL_WORDS if spec.py_type is bool else spec.py_type(raw) is not None
-        except ValueError:
+            valid = raw.strip().lower() in _BOOL_WORDS if spec.py_type is bool else math.isfinite(spec.py_type(raw))
+        except (ValueError, OverflowError):
             valid = False
         if not valid:
             problems.append(f"{spec.env_key} is not a valid {spec.py_type.__name__}")
@@ -159,12 +216,12 @@ def _usable_env(home: str, files: _Files, problems: list[str]) -> dict[str, str]
     return env
 
 
-def _parse(home: str, files: _Files) -> tuple[LCMConfig, str]:
+def _parse(home: str, files: _Files, unreadable: list[str]) -> tuple[LCMConfig, str]:
     """The profile's configuration without its unusable values, and what those are.
 
     The text goes to logs and to ``lcm_status``: it names settings, never values.
     """
-    problems: list[str] = []
+    problems = list(unreadable)
     cfg = _usable_yaml(files.config_yaml, problems)
     config = LCMConfig.from_sources(_usable_env(home, files, problems), cfg)
     defaults = LCMConfig()
@@ -173,8 +230,7 @@ def _parse(home: str, files: _Files) -> tuple[LCMConfig, str]:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             continue
         if (
-            not math.isfinite(value)
-            or (value < 0 and name != "incremental_max_depth")
+            (value < 0 and name != "incremental_max_depth")
             or (value == 0 and name in _MUST_BE_POSITIVE)
             or (value > 1 and name == "context_threshold")
         ):
@@ -198,6 +254,7 @@ class _HomeConfig:
         self._config: LCMConfig | None = None
         self._seen: tuple[bytes | None, ...] | None = None  # last files examined
         self._seen_error = ""
+        self._warned: tuple[Any, ...] | None = None  # (error, files) last logged
         self._good: tuple[bytes | None, ...] = (None, None, None)  # files behind _config
 
     def current(self) -> LCMConfig:
@@ -206,44 +263,49 @@ class _HomeConfig:
             try:
                 self._check_files()
             except Exception as exc:
-                logger.debug("LCM configuration read failed", exc_info=True)
-                self._report(f"{type(exc).__name__} while reading it")
+                logger.debug("LCM configuration read failed: %s", type(exc).__name__)
+                self._report(f"{type(exc).__name__} while reading it", None)
                 if self._config is None:
-                    self._config = self._without_files()
+                    # ImportError: a host without the profile env reader.
+                    self._config = (
+                        LCMConfig.from_env() if isinstance(exc, ImportError)
+                        else LCMConfig.from_sources(_deployment_env(), {})
+                    )
             return self._config
 
-    @staticmethod
-    def _without_files() -> LCMConfig:
-        try:
-            return LCMConfig.from_sources(_deployment_env(), {})
-        except ImportError:  # host without the profile env reader
-            return LCMConfig.from_env()
-
     def _check_files(self) -> None:
-        files = _read_files(self.home)
+        files, unreadable = _read_files(self.home)
         digests = files.digests()
-        if digests == self._seen:
-            self._report(self._seen_error)
+        if digests == self._seen and not unreadable:
+            self._report(self._seen_error, digests)
             return
         if self._config is not None:
             if _still_settling(self.home):
                 return
-            for name, before, now in zip(files._fields, self._good, digests):
-                if before is not None and now is None:
-                    label = {"env": ".env", "managed_env": "managed .env", "config_yaml": "config.yaml"}[name]
-                    self._report(f"{label} is missing or empty")
-                    return
-        config, error = _parse(self.home, files)
-        if self._config is not None and _read_files(self.home).digests() != digests:
+            gone = unreadable or [
+                f"{_LABELS[name]} is missing or empty"
+                for name, before, now in zip(files._fields, self._good, digests)
+                if before is not None and now is None
+            ]
+            if gone:
+                self._report("; ".join(gone), digests)
+                return
+        config, error = _parse(self.home, files, unreadable)
+        if self._config is not None and _read_files(self.home)[0].digests() != digests:
             return  # edited while being read
-        self._seen, self._seen_error = digests, error
+        # An unreadable file has no digest: look again next time.
+        self._seen, self._seen_error = None if unreadable else digests, error
         if self._config is None or not error:
             self._config, self._good = config, digests
-        self._report(error)
+        self._report(error, digests)
 
-    def _report(self, error: str) -> None:
-        if error and error != self.error:
-            logger.warning("LCM configuration of %s has errors, those settings are not applied: %s", self.home, error)
+    def _report(self, error: str, digests: tuple[bytes | None, ...] | None) -> None:
+        """Log an error once per state of the files, so each refused edit is logged."""
+        if error and (error, digests) != self._warned:
+            logger.warning(
+                "LCM configuration of %s has errors; no edit is applied until they are fixed: %s", self.home, error
+            )
+        self._warned = (error, digests) if error else None
         self.error = error
 
     def report_restart_fields(self, fields: list[str]) -> None:
@@ -258,6 +320,7 @@ _HOMES_LOCK = threading.Lock()
 
 
 def _home_config(home: str) -> _HomeConfig:
+    home = os.path.realpath(home)
     with _HOMES_LOCK:
         return _HOMES.setdefault(home, _HomeConfig(home))
 

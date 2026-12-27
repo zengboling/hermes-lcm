@@ -191,7 +191,12 @@ Restart Hermes after changing plugin or context-engine config.
 Compaction and summary settings (thresholds, fresh tail, chunk sizes, summary and
 fallback models, timeouts, spend limits) need no restart: LCM re-reads the profile's
 `.env` and `config.yaml` before each compaction decision; a file saved within the last
-second waits for the next one. An invalid edit is logged and the running settings stay.
+second waits for the next one. An invalid edit is logged and the running settings stay;
+no further edit applies until it is fixed. The same holds for a deleted or empty file: to
+drop all its settings, leave a comment in it. Each `LCM_*` setting must be on one line
+(write `\n` inside double quotes for a line break) and must not contain `NAME_X=`.
+A running compaction keeps the settings it started with; `lcm_status` shows
+`config_reload.held_by_compaction`, and one that never returns blocks reloads for that agent.
 A raised threshold is not re-checked against the summary model's window until the
 model changes or a new session starts. Storage, embedding, session-filter and ingest settings
 still need a restart; `lcm_status` lists them under `config_reload.restart_required`.
