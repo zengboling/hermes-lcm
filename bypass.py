@@ -8,17 +8,28 @@ deterministic tail-compaction fallback. State stays on the engine (accessed via
 unchanged.
 """
 
+import contextvars
 import copy
 import importlib
+import inspect
 import logging
+import time
 from typing import Any, Dict, List, Optional
 
 from .message_analysis import _assistant_tool_call_ids
 from .message_content import normalize_content_value
+from .model_routing import parse_lcm_model_override
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .tokens import count_messages_tokens
 
 logger = logging.getLogger(__name__)
+
+# The host retries by calling ``_generate_summary`` on itself. Only the outermost
+# call may walk the LCM fallback list. Context-local, because a timed-out attempt
+# can still be unwinding on another thread with the same compressor.
+_IN_SUMMARY_CALL: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "hermes_lcm_in_host_summary_call", default=False
+)
 
 
 class BypassMixin:
@@ -172,10 +183,79 @@ class BypassMixin:
                 exc,
             )
             return None
+        self._install_summary_fallback_models(compressor)
         self._host_fallback_compressor = compressor
         self._host_fallback_session_id = session_id
         self._sync_host_fallback_compressor(compressor)
         return compressor
+
+    def _install_summary_fallback_models(self, compressor: Any) -> None:
+        """Let the native compressor use ``summary_fallback_models`` too.
+
+        The host's own chain never switches provider on a content-policy refusal,
+        so a delegate whose summary is refused would lose its history to the
+        static fallback. Once the host has given up, try each configured model
+        through its pinned-route hook. Hosts without that hook are left alone.
+        """
+        routes = []
+        for value in self._config.summary_fallback_models or []:
+            route = parse_lcm_model_override(value)
+            if route.model:
+                routes.append(
+                    {"provider": route.provider, "model": route.model} if route.provider else {"model": route.model}
+                )
+        generate = getattr(compressor, "_generate_summary", None)
+        pin_route = getattr(importlib.import_module("agent.context_compressor"), "pin_summary_route", None)
+        if not routes or not callable(generate) or not callable(pin_route):
+            return
+        try:
+            if "bypass_cooldown" not in inspect.signature(generate).parameters:
+                return
+        except (TypeError, ValueError):
+            return
+
+        def generate_with_fallback(turns: List[Dict[str, Any]], *args: Any, **kwargs: Any) -> Optional[str]:
+            if _IN_SUMMARY_CALL.get():
+                return generate(turns, *args, **kwargs)
+            cooling_down = not kwargs.get("bypass_cooldown") and time.monotonic() < (
+                getattr(compressor, "_summary_failure_cooldown_until", 0.0) or 0.0
+            )
+            token = _IN_SUMMARY_CALL.set(True)
+            try:
+                summary = generate(turns, *args, **kwargs)
+                # In a cooldown nothing was attempted; the host is backing off
+                # after every route, these included, has already failed.
+                if summary or cooling_down:
+                    return summary
+                kwargs["bypass_cooldown"] = True  # the failure just now armed it
+                # The host picks abort or static summary from these. If no
+                # fallback works either, its own failure must decide, not theirs.
+                host_failure = {
+                    name: value
+                    for name, value in vars(compressor).items()
+                    if name.startswith("_last_summary_") or name == "_summary_model_fallen_back"
+                }
+                for route in routes:
+                    logger.warning(
+                        "LCM host summary failed for %s (%s); trying summary fallback model %s",
+                        self._bypass_lcm_session_id(),
+                        getattr(compressor, "_last_summary_error", None) or "no summary",
+                        route["model"],
+                    )
+                    # Already spent on this window: without the latch, a failed
+                    # fallback would retry the main model before the next one.
+                    compressor._summary_model_fallen_back = True
+                    with pin_route(route):
+                        summary = generate(turns, *args, **kwargs)
+                    if summary:
+                        logger.info("LCM host summary written by fallback model %s", route["model"])
+                        return summary
+                vars(compressor).update(host_failure)
+                return None
+            finally:
+                _IN_SUMMARY_CALL.reset(token)
+
+        compressor._generate_summary = generate_with_fallback
 
     def _sync_host_fallback_compressor(self, compressor: Any) -> None:
         """Keep the delegated native compressor aligned with LCM runtime metadata."""
