@@ -825,7 +825,7 @@ class CompactionMixin:
                 )
             elif self._config.dynamic_leaf_chunk_enabled:
                 working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
-                if raw_tokens_outside_tail < working_leaf_chunk_tokens and not force_overflow:
+                if raw_tokens_outside_tail < working_leaf_chunk_tokens and not force_overflow and not self._child_tight_pass:
                     if not (deferred_maintenance_active and critical_budget_pressure):
                         noop_reason = (
                             "raw backlog outside fresh tail is below leaf chunk threshold"
@@ -836,7 +836,7 @@ class CompactionMixin:
                 else:
                     to_compact = self._select_oldest_leaf_chunk(candidate_raw, working_leaf_chunk_tokens)
             else:
-                if raw_tokens_outside_tail < self._config.leaf_chunk_tokens and not force_overflow:
+                if raw_tokens_outside_tail < self._config.leaf_chunk_tokens and not force_overflow and not self._child_tight_pass:
                     if not (deferred_maintenance_active and critical_budget_pressure):
                         noop_reason = (
                             "raw backlog outside fresh tail is below leaf chunk threshold"

@@ -15,6 +15,7 @@ threshold, the native compressor used for bypassed sessions finishes the job.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
 from .message_content import normalize_content_value
@@ -25,6 +26,11 @@ logger = logging.getLogger(__name__)
 # A third of the threshold leaves room for the system prompt, tool schemas and
 # one full leaf chunk, even in a 70k window.
 _CHILD_TAIL_THRESHOLD_DIVISOR = 3
+
+# The second, tighter pass must be able to free at least 1/20 of the threshold.
+_CHILD_TIGHT_PASS_MIN_SHARE = 20
+
+_SUMMARY_ROW_RE = re.compile(r"\s*\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\]")
 
 # Separates the assistant-role summary from the assistant row that opens the
 # fresh tail. Without it the host merges the two, and the next compaction would
@@ -77,6 +83,8 @@ class DelegateChildMixin:
         A child is one long tool loop, so the newest 32 rows can fill its whole
         window. LCM would then never find a backlog to summarize.
         """
+        if self._child_tight_pass:
+            return 1  # the newest message and its tool group
         configured = max(0, int(self._config.fresh_tail_max_tokens or 0))
         if not self._owns_delegate_child() or self.threshold_tokens <= 0:
             return configured
@@ -97,35 +105,58 @@ class DelegateChildMixin:
             "" if calls or message.get("tool_call_id") else normalize_content_value(message.get("content")) or "",
         )
 
+    def _anchor_child_cursor(self, messages: List[Dict[str, Any]]) -> None:
+        """Remember the last row covered by the cursor; it moves with every ingest."""
+        if self._owns_delegate_child():
+            self._child_cursor_anchor = self._child_row_key(messages[-1]) if messages else None
+
     def _set_child_cursor(self, messages: List[Dict[str, Any]]) -> None:
         self._ingest_cursor = len(messages)
-        self._child_cursor_anchor = self._child_row_key(messages[-1]) if messages else None
+        self._anchor_child_cursor(messages)
 
     def _realign_child_cursor(self, messages: List[Dict[str, Any]]) -> None:
-        """Re-find the last stored row after the host repaired the list.
+        """Re-find the last stored row after the host edited the list.
 
-        The host merges adjacent user rows (brief and steer) once compress()
-        returns. The list gets shorter, and a cursor kept as a length would
-        then skip the first new row.
+        Once compress() returns, the host may merge adjacent user rows (brief
+        and steer) or put a delivered reply back. The list then gets shorter or
+        longer, and a cursor kept as a length would skip or repeat a row. The
+        anchor stays set, because the host can edit the list more than once.
         """
-        anchor, self._child_cursor_anchor = self._child_cursor_anchor, None
+        anchor = self._child_cursor_anchor
         if anchor is None or not self._owns_delegate_child() or self._ingest_cursor_needs_reconcile:
             return
-        for index in range(min(self._ingest_cursor, len(messages)) - 1, -1, -1):
-            if self._child_row_key(messages[index]) == anchor:
-                self._ingest_cursor = index + 1
-                return
+        expected = self._ingest_cursor - 1
+        found = [i for i, message in enumerate(messages) if self._child_row_key(message) == anchor]
+        if found:
+            self._ingest_cursor = min(found, key=lambda i: abs(i - expected)) + 1
+
+    def _is_child_scaffold_row(self, message: Dict[str, Any]) -> bool:
+        """Whether *message* is a summary or nudge this module put in the context.
+
+        A resumed child gets them back from the host transcript. They are not
+        conversation, so they must not be stored as rows.
+        """
+        if not self._owns_delegate_child() or message.get("tool_calls"):
+            return False
+        content = normalize_content_value(message.get("content")) or ""
+        if message.get("role") == "user":
+            return content == CHILD_CONTINUE_NUDGE
+        return (
+            message.get("role") == "assistant"
+            and _SUMMARY_ROW_RE.match(content) is not None
+            and self._is_replayed_context_scaffold_message(message)
+        )
 
     # -- compaction --------------------------------------------------------
 
     def _split_child_user_rows(
-        self, messages: List[Dict[str, Any]]
+        self, messages: List[Dict[str, Any]], already_pinned: Optional[List[Dict[str, Any]]] = None
     ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """Split *messages* into (rows LCM may compact, user rows to pin)."""
         tail_start = self._fresh_tail_start(messages)
         header = _host_replay_header()
         rest: List[Dict[str, Any]] = []
-        pinned: List[Dict[str, Any]] = []
+        pinned: List[Dict[str, Any]] = list(already_pinned or [])
         for index, message in enumerate(messages):
             if message.get("role") != "user":
                 rest.append(message)
@@ -162,6 +193,23 @@ class DelegateChildMixin:
                 body.insert(1, {"role": "user", "content": CHILD_CONTINUE_NUDGE})
         return [*compacted[:lead], *pinned, *body]
 
+    @staticmethod
+    def _restore_child_user_rows(
+        messages: List[Dict[str, Any]], pinned: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Put back pinned rows the native compressor summarized; it keeps only the brief."""
+        kept = "\n".join(
+            normalize_content_value(m.get("content")) or "" for m in messages if m.get("role") == "user"
+        )
+        lost = [row for row in pinned if (normalize_content_value(row.get("content")) or "").strip() not in kept]
+        if not lost:
+            return messages
+        first_user = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
+        at = 0 if first_user is None else first_user + 1
+        if first_user is None and messages and messages[0].get("role") == "system":
+            at = 1
+        return [*messages[:at], *lost, *messages[at:]]
+
     def _child_observed_tokens(self, messages: List[Dict[str, Any]], current_tokens: Optional[int]) -> int:
         if current_tokens and current_tokens > 0:
             return int(current_tokens)
@@ -195,17 +243,37 @@ class DelegateChildMixin:
         result = messages
         compacted = False
         stored = False
+        pinned: List[Dict[str, Any]] = []
         try:
             # Store every row first. The pinned rows are then left out of the
             # list being compacted, so the cursor must match the shorter list.
             replay = self._ingest_messages(messages)
             stored = True
             rest, pinned = self._split_child_user_rows(replay)
-            self._ingest_cursor = len(rest)
+            self._set_child_cursor(rest)
             shortened = self._compress_impl(
                 rest, current_tokens=observed, focus_topic=focus_topic, force=force
             )
             compacted = self._last_compression_status == "compacted"
+            after = count_messages_tokens([*pinned, *shortened]) + overhead
+            if self.threshold_tokens > 0 and observed >= self.threshold_tokens and (
+                not compacted or after >= self.threshold_tokens
+            ):
+                # Too much sits in the tail, or too little outside it. Keep only
+                # the newest tool group and let LCM summarize all the rest.
+                self._child_tight_pass = True
+                try:
+                    tight, tight_pinned = self._split_child_user_rows(shortened, pinned)
+                    outside = tight[self._leading_anchor_count(tight):self._fresh_tail_start(tight)]
+                    if count_messages_tokens(outside) * _CHILD_TIGHT_PASS_MIN_SHARE >= self.threshold_tokens:
+                        self._set_child_cursor(tight)
+                        shortened = self._compress_impl(
+                            tight, current_tokens=after, focus_topic=focus_topic, force=force
+                        )
+                        pinned = tight_pinned
+                        compacted = compacted or self._last_compression_status == "compacted"
+                finally:
+                    self._child_tight_pass = False
             if compacted or shortened != rest:
                 result = self._join_child_user_rows(shortened, pinned)
             elif replay != messages:
@@ -241,6 +309,7 @@ class DelegateChildMixin:
             result, current_tokens=after, focus_topic=focus_topic, force=force
         )
         if stored:
+            native = self._restore_child_user_rows(native, pinned)
             self._set_child_cursor(native)
         self.compression_count = count_before + 1
         logger.info(

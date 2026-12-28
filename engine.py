@@ -876,6 +876,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
         self._is_agent_clone = False
         self._owned_delegate_session_id = ""
         self._child_cursor_anchor: tuple | None = None
+        self._child_tight_pass = False
         self._host_requested_tools = False
         self._auxiliary_session_ids: set[str] = set()
         self._auxiliary_lineage_session_ids: set[str] = set()
@@ -5690,6 +5691,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
                 )
             )
             for offset, (original_msg, replay_msg) in enumerate(zip(original_new_messages, new_messages)):
+                if self._is_child_scaffold_row(replay_msg):
+                    continue
                 absolute_idx = cursor + offset
                 replay_text = text_content_for_pattern_matching(replay_msg.get("content")) or ""
                 original_text = text_content_for_pattern_matching(original_msg.get("content")) or ""
@@ -5839,6 +5842,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
 
         if not messages_to_store_with_index:
             self._ingest_cursor = n
+            self._anchor_child_cursor(messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
             self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -5853,6 +5857,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             )
             if not messages_to_store_with_index:
                 self._ingest_cursor = n
+                self._anchor_child_cursor(messages)
                 self._compression_boundary_ingest_pending = False
                 self._compression_boundary_active_placeholder_digest_budget = {}
                 self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -5921,6 +5926,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
         # would let a rebuild publish 'ready' from old sources and omit the leaf
         # (maintainer #388 P1).
         self._ingest_cursor = n
+        self._anchor_child_cursor(messages)
         self._compression_boundary_ingest_pending = False
         self._compression_boundary_active_placeholder_digest_budget = {}
         self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -6028,7 +6034,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             return rows
         if not stored:
             return rows
-        if len(rows) < _REPLAY_DEDUPE_MIN_BATCH:
+        if len(rows) < _REPLAY_DEDUPE_MIN_BATCH and not self._owns_delegate_child():
             # A short ambiguous batch is indistinguishable from a deliberate
             # repeat of the last turn(s) (a resent message, a retried tool
             # call); the reconciliation contract stores it. The duplication
@@ -6051,8 +6057,11 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             batch_counts[key] += 1
         skip_remaining = {key: min(count, stored.get(key, 0)) for key, count in batch_counts.items()}
         kept: list[tuple[int, Dict[str, Any]]] = []
+        # A resumed child replays a short list, so it is deduplicated at any size.
+        # Its last user row is the new instruction, even if it repeats an old one.
+        new_turn = rows[-1] if self._owns_delegate_child() and rows[-1][1].get("role") == "user" else None
         for key, row in keyed:
-            if skip_remaining.get(key, 0) > 0:
+            if row is not new_turn and skip_remaining.get(key, 0) > 0:
                 skip_remaining[key] -= 1
                 continue
             kept.append(row)

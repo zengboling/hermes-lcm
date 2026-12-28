@@ -195,7 +195,9 @@ def test_child_falls_back_to_native_compressor(prototype, monkeypatch, caplog, f
     native.compress.return_value = [{"role": "user", "content": "native"}]
     monkeypatch.setattr(child.engine, "_get_host_fallback_compressor", lambda: native)
     with caplog.at_level("INFO"):
-        assert child.compress(messages) == [{"role": "user", "content": "native"}]
+        result = child.compress(messages)
+    # The native result dropped the brief, so it is put back.
+    assert [m["content"] for m in result] == ["native", "BRIEF child"]
     assert "compaction path=native" in caplog.text
 
 
@@ -218,3 +220,47 @@ def test_shared_prototype_never_claims_a_child(prototype) -> None:
             self.start("child")
 
     assert not Shared().engine._owns_delegate_child()
+
+
+def test_tight_pass_summarizes_a_full_tail_and_keeps_its_steer(prototype, tmp_path, seen, caplog) -> None:
+    child = AgentFrame(prototype, "child", "parent")
+    # Two large rounds: the capped tail alone leaves the child over its threshold.
+    messages = transcript("child", rounds=3, size=22_000)
+    messages.insert(6, {"role": "user", "content": "STEER also note sizes"})
+    with caplog.at_level("INFO"):
+        result = child.engine.compress(messages, current_tokens=70_000)
+    assert "compaction path=lcm tokens" in caplog.text
+    text = json.dumps(result)
+    assert "BRIEF child" in text and "STEER also" in text
+    everything = text + "".join(seen)
+    assert all(f"KEY-child-{n} " in everything for n in range(3))
+
+
+def test_resumed_child_does_not_store_its_own_summary(prototype, tmp_path, seen) -> None:
+    first = AgentFrame(prototype, "child", "parent")
+    result = first.compress(transcript("child"))
+    first.end(result)
+    resumed = AgentFrame(prototype, "child", "parent")
+    resumed.ingest([*result, {"role": "user", "content": "one more thing"}])
+    assert count(tmp_path, "messages", "child") == 43
+
+
+def test_cursor_survives_a_row_the_host_puts_back(prototype, tmp_path, seen) -> None:
+    child = AgentFrame(prototype, "child", "parent")
+    result = child.compress(transcript("child"))
+    child.start("child", boundary_reason="compression", old_session_id="child")
+    longer = [*result[:2], {"role": "assistant", "content": "reply put back"}, *result[2:]]
+    child.ingest(longer)
+    child.ingest(longer + transcript("child", rounds=1, first=20))
+    assert count(tmp_path, "messages", "child") == 44
+
+
+@pytest.mark.parametrize("message", ["one more thing", "BRIEF child"])
+def test_short_resume_stores_only_the_new_message(prototype, tmp_path, seen, message) -> None:
+    first = AgentFrame(prototype, "child", "parent")
+    result = first.compress(transcript("child", rounds=3, size=20_000))
+    first.end(result)
+    before = count(tmp_path, "messages", "child")
+    resumed = AgentFrame(prototype, "child", "parent")
+    resumed.ingest([*result, {"role": "user", "content": message}])
+    assert count(tmp_path, "messages", "child") == before + 1
