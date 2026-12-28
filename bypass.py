@@ -597,15 +597,23 @@ class BypassMixin:
         target_tokens: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """Last-resort size guard when Hermes' native compressor is unavailable."""
+        if self._owns_delegate_child():
+            messages = self._excerpt_child_tool_results(messages, target_tokens)
+            if target_tokens is None or count_messages_tokens(messages) <= target_tokens:
+                return self._sanitize_active_context_messages(messages)
         if len(messages) <= 2:
             return self._trim_bypass_compacted_to_cap(messages, target_tokens)
         head_count = max(1, min(self.protect_first_n, len(messages)))
         tail_count = max(1, min(self.protect_last_n, len(messages) - head_count))
+        cause = (
+            "neither LCM nor Hermes native compression could shrink this delegated task enough."
+            if self._owns_delegate_child()
+            else "this session is ignored/stateless for LCM, and Hermes native compression was unavailable."
+        )
         marker = {
             "role": "user",
             "content": (
-                f"{TRIM_NOTICE_PREFIX} this session is ignored/stateless for LCM, "
-                "and Hermes native compression was unavailable. Older messages "
+                f"{TRIM_NOTICE_PREFIX} {cause} Older messages "
                 "were dropped to keep the request within the model context window.]"
             ),
         }
@@ -650,6 +658,10 @@ class BypassMixin:
             observed_tokens=observed_tokens,
             messages=safe_messages,
         )
+        if target_tokens is not None and self._owns_delegate_child():
+            # System prompt and tool schemas count against the threshold too.
+            overhead = max(0, observed_tokens - count_messages_tokens(messages))
+            target_tokens = max(target_tokens // 2, target_tokens - overhead)
 
         compressor = self._get_host_fallback_compressor()
         if compressor is None:
@@ -712,7 +724,9 @@ class BypassMixin:
         self.compression_count += max(1, after_count - before_count)
         compacted = self._sanitize_active_context_messages(compacted)
         if target_tokens is not None and count_messages_tokens(compacted) > target_tokens:
-            compacted = self._fallback_tail_compaction(safe_messages, target_tokens=target_tokens)
+            # A child keeps what native compression achieved and shortens the rest.
+            source = compacted if self._owns_delegate_child() else safe_messages
+            compacted = self._fallback_tail_compaction(source, target_tokens=target_tokens)
             if compacted != safe_messages:
                 self._last_compress_aborted = False
         return compacted

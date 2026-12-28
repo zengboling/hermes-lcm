@@ -31,6 +31,9 @@ _CHILD_TAIL_THRESHOLD_DIVISOR = 3
 # The second, tighter pass must be able to free at least 1/20 of the threshold.
 _CHILD_TIGHT_PASS_MIN_SHARE = 20
 
+_EXCERPT_CHARS = 600
+_POINTER_TOKENS = 100  # room for the archive path added to a shortened row
+
 _SUMMARY_ROW_RE = re.compile(r"\s*\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\]")
 
 # Separates the assistant-role summary from the assistant row that opens the
@@ -49,6 +52,23 @@ def _is_host_summary_row(message: Dict[str, Any]) -> bool:
         content = normalize_content_value(message.get("content")) or ""
         return content.lstrip().startswith("[CONTEXT COMPACTION")
     return bool(_is_context_summary_message(message))
+
+
+def _excerpt(tool_name: str, tool_args: str, row: Dict[str, Any]) -> str:
+    """Head and tail of a tool result, in the host's own format when available."""
+    content = row["content"]
+    try:
+        from agent.compaction.stubs import unread_excerpt_stub
+
+        return str(unread_excerpt_stub(tool_name, tool_args, content, row.get("effect_disposition")))
+    except Exception:
+        logger.debug("LCM uses its own excerpt format", exc_info=True)
+    if len(content) <= 2 * _EXCERPT_CHARS:
+        return content
+    return (
+        f"[{tool_name}] output shortened from {len(content):,} chars; its beginning and end follow.\n"
+        f"{content[:_EXCERPT_CHARS]}\n--- end of head / start of tail ---\n{content[-_EXCERPT_CHARS:]}"
+    )
 
 
 def _host_replay_header() -> str:
@@ -210,6 +230,71 @@ class DelegateChildMixin:
         if first_user is None and messages and messages[0].get("role") == "system":
             at = 1
         return [*messages[:at], *lost, *messages[at:]]
+
+    def _excerpt_child_tool_results(
+        self, messages: List[Dict[str, Any]], target_tokens: Optional[int]
+    ) -> List[Dict[str, Any]]:
+        """Shorten the largest tool results to a head/tail excerpt until the list fits.
+
+        The native compressor does nothing with six messages or fewer, and after
+        an LCM pass a child can be that short while one result fills the window.
+        """
+        excess = count_messages_tokens(messages) - (target_tokens or 0)
+        if target_tokens is None or excess <= 0:
+            return messages
+        calls = {
+            str(call.get("id") or ""): call.get("function") or {}
+            for message in messages
+            for call in message.get("tool_calls") or []
+            if isinstance(call, dict)
+        }
+        rows = list(messages)
+        sizes = {
+            index: count_messages_tokens([message])
+            for index, message in enumerate(messages)
+            if message.get("role") == "tool" and isinstance(message.get("content"), str)
+        }
+        for index in sorted(sizes, key=lambda i: sizes[i], reverse=True):
+            if excess <= 0:
+                break
+            row = messages[index]
+            function = calls.get(str(row.get("tool_call_id") or ""), {})
+            text = _excerpt(str(function.get("name") or "tool"), str(function.get("arguments") or ""), row)
+            shortened = {**row, "content": text}
+            saved = sizes[index] - count_messages_tokens([shortened]) - _POINTER_TOKENS
+            if saved <= 0:
+                continue
+            excess -= saved
+            rows[index] = shortened
+        return self._point_to_originals(messages, rows)
+
+    def _point_to_originals(
+        self, messages: List[Dict[str, Any]], rows: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Archive the full text of every shortened row and name the file in it."""
+        changed = [i for i, row in enumerate(rows) if row is not messages[i]]
+        if not changed:
+            return rows
+        archived = rows
+        try:
+            from agent.message_metadata import mark_unread_excerpt
+            from tools.results import archive_compaction_drops
+
+            archived, _written, _kept = archive_compaction_drops(messages, rows, self._session_id)
+            for index in changed:
+                mark_unread_excerpt(archived[index])
+        except Exception:
+            logger.warning("LCM could not archive shortened results of child %s", self._session_id, exc_info=True)
+        result = list(rows)
+        for index in changed:
+            row = archived[index]
+            if row.get("content") in (messages[index].get("content"), rows[index]["content"]):
+                # No archive file: the row must still give way, and LCM has the original.
+                note = f" [full result is stored in LCM, tool_call_id {rows[index].get('tool_call_id')}]"
+                row = {**rows[index], "content": rows[index]["content"] + note}
+            result[index] = row
+        logger.info("LCM shortened %d oversized tool results of delegate child %s", len(changed), self._session_id)
+        return result
 
     def _child_observed_tokens(self, messages: List[Dict[str, Any]], current_tokens: Optional[int]) -> int:
         if current_tokens and current_tokens > 0:
