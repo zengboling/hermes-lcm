@@ -2852,20 +2852,6 @@ def _embedding_pending_rows(
         if inflight_exists
         else ""
     )
-    # Recall leaves delegate children out, so embedding them buys nothing.
-    has_messages = conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages'"
-    ).fetchone()
-    child_clause = (
-        """
-        AND n.session_id NOT IN (
-            SELECT session_id FROM messages
-            WHERE source = 'subagent' AND session_id IS NOT NULL
-        )
-        """
-        if has_messages
-        else ""
-    )
     where = """
         n.depth = 0
         AND NOT EXISTS (
@@ -2875,7 +2861,7 @@ def _embedding_pending_rows(
               AND m.embedded_kind = 'summary'
               AND m.identity_hash = ?
         )
-    """ + inflight_clause + child_clause
+    """ + inflight_clause
     args: tuple[object, ...] = (
         (identity_hash, identity_hash) if inflight_exists else (identity_hash,)
     )
@@ -4375,8 +4361,7 @@ def _chunk_pending_rows(
     documents: list[tuple[str, str, int]] = []
     meta: dict[str, tuple[int, int, int, int]] = {}
     for row in conn.execute(
-        "SELECT store_id, role, content FROM messages "
-        "WHERE COALESCE(source, '') <> 'subagent' ORDER BY store_id DESC"
+        "SELECT store_id, role, content FROM messages ORDER BY store_id DESC"
     ):
         for chunk in chunk_message(row[0], row[1], row[2], policy=policy):
             chunk_id = chunk.chunk_id

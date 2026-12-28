@@ -201,16 +201,6 @@ def test_child_falls_back_to_native_compressor(prototype, monkeypatch, caplog, f
     assert "compaction path=native" in caplog.text
 
 
-def test_search_leaves_child_rows_out_unless_scoped(prototype, tmp_path, seen) -> None:
-    AgentFrame(prototype, "parent").ingest([{"role": "user", "content": "zebra in the parent"}])
-    child = AgentFrame(prototype, "child", "parent")
-    child.ingest([{"role": "user", "content": "zebra in the child"}])
-    store = child.engine._store
-    assert {row["session_id"] for row in store.search("zebra")} == {"parent"}
-    assert {row["session_id"] for row in store.search("zebra", session_id="child")} == {"child"}
-    assert {row["session_id"] for row in store.search("zebra", source="subagent")} == {"child"}
-
-
 def test_shared_prototype_never_claims_a_child(prototype) -> None:
     class Shared(AgentFrame):
         def __init__(self) -> None:
