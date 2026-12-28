@@ -18,6 +18,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
+from .bypass import TRIM_NOTICE_PREFIX
 from .message_content import normalize_content_value
 from .tokens import count_messages_tokens
 
@@ -140,7 +141,7 @@ class DelegateChildMixin:
             return False
         content = normalize_content_value(message.get("content")) or ""
         if message.get("role") == "user":
-            return content == CHILD_CONTINUE_NUDGE
+            return content == CHILD_CONTINUE_NUDGE or content.startswith(TRIM_NOTICE_PREFIX)
         return (
             message.get("role") == "assistant"
             and _SUMMARY_ROW_RE.match(content) is not None
@@ -220,6 +221,47 @@ class DelegateChildMixin:
             int(gated_tokens) if gated_session_id == self._session_id else 0,
         )
 
+    def _compact_stored_child(
+        self,
+        replay: List[Dict[str, Any]],
+        observed: int,
+        overhead: int,
+        *,
+        focus_topic: Optional[str],
+        force: bool,
+    ) -> tuple[List[Dict[str, Any]], bool, List[Dict[str, Any]]]:
+        """Compact stored rows with LCM; return (context, whether it shrank, pinned rows)."""
+        # The pinned rows are left out of the list being compacted, so the
+        # cursor must match the shorter list.
+        rest, pinned = self._split_child_user_rows(replay)
+        self._set_child_cursor(rest)
+        shortened = self._compress_impl(
+            rest, current_tokens=observed, focus_topic=focus_topic, force=force
+        )
+        compacted = self._last_compression_status == "compacted"
+        after = count_messages_tokens([*pinned, *shortened]) + overhead
+        if self.threshold_tokens > 0 and observed >= self.threshold_tokens and (
+            not compacted or after >= self.threshold_tokens
+        ):
+            # Too much sits in the tail, or too little outside it. Keep only
+            # the newest tool group and let LCM summarize all the rest.
+            self._child_tight_pass = True
+            try:
+                tight, tight_pinned = self._split_child_user_rows(shortened, pinned)
+                outside = tight[self._leading_anchor_count(tight):self._fresh_tail_start(tight)]
+                if count_messages_tokens(outside) * _CHILD_TIGHT_PASS_MIN_SHARE >= self.threshold_tokens:
+                    self._set_child_cursor(tight)
+                    shortened = self._compress_impl(
+                        tight, current_tokens=after, focus_topic=focus_topic, force=force
+                    )
+                    pinned = tight_pinned
+                    compacted = compacted or self._last_compression_status == "compacted"
+            finally:
+                self._child_tight_pass = False
+        if compacted or shortened != rest:
+            return self._join_child_user_rows(shortened, pinned), compacted, pinned
+        return replay, compacted, pinned
+
     def _compress_delegate_child(
         self,
         messages: List[Dict[str, Any]],
@@ -242,52 +284,32 @@ class DelegateChildMixin:
 
         result = messages
         compacted = False
-        stored = False
-        pinned: List[Dict[str, Any]] = []
         try:
-            # Store every row first. The pinned rows are then left out of the
-            # list being compacted, so the cursor must match the shorter list.
+            # Store every row first.
             replay = self._ingest_messages(messages)
-            stored = True
-            rest, pinned = self._split_child_user_rows(replay)
-            self._set_child_cursor(rest)
-            shortened = self._compress_impl(
-                rest, current_tokens=observed, focus_topic=focus_topic, force=force
-            )
-            compacted = self._last_compression_status == "compacted"
-            after = count_messages_tokens([*pinned, *shortened]) + overhead
-            if self.threshold_tokens > 0 and observed >= self.threshold_tokens and (
-                not compacted or after >= self.threshold_tokens
-            ):
-                # Too much sits in the tail, or too little outside it. Keep only
-                # the newest tool group and let LCM summarize all the rest.
-                self._child_tight_pass = True
-                try:
-                    tight, tight_pinned = self._split_child_user_rows(shortened, pinned)
-                    outside = tight[self._leading_anchor_count(tight):self._fresh_tail_start(tight)]
-                    if count_messages_tokens(outside) * _CHILD_TIGHT_PASS_MIN_SHARE >= self.threshold_tokens:
-                        self._set_child_cursor(tight)
-                        shortened = self._compress_impl(
-                            tight, current_tokens=after, focus_topic=focus_topic, force=force
-                        )
-                        pinned = tight_pinned
-                        compacted = compacted or self._last_compression_status == "compacted"
-                finally:
-                    self._child_tight_pass = False
-            if compacted or shortened != rest:
-                result = self._join_child_user_rows(shortened, pinned)
-            elif replay != messages:
-                result = replay
-        except Exception:
-            logger.warning(
-                "LCM compaction failed for delegate child %s; using the native compressor",
-                self._session_id,
-                exc_info=True,
-            )
-            result = messages
-            compacted = False
-        if stored:
-            self._set_child_cursor(result)
+            self._record_ingest_success()
+        except Exception as exc:
+            # LCM cannot summarize rows it does not have. Queue them, so that
+            # the native compressor may drop them from the context.
+            self._record_ingest_failure("delegate child compaction", exc)
+            self._queue_child_rows(messages, exc)
+            self._last_compression_status = "noop"
+            self._last_compression_noop_reason = "LCM storage unavailable"
+            replay = None
+        _, pinned = self._split_child_user_rows(messages if replay is None else replay)
+        if replay is not None:
+            try:
+                result, compacted, pinned = self._compact_stored_child(
+                    replay, observed, overhead, focus_topic=focus_topic, force=force
+                )
+            except Exception:
+                self._rollback_child_storage()
+                logger.warning(
+                    "LCM compaction failed for delegate child %s; using the native compressor",
+                    self._session_id,
+                    exc_info=True,
+                )
+        self._set_child_cursor(result)
 
         after = count_messages_tokens(result) + overhead
         needs_room = force or (self.threshold_tokens > 0 and observed >= self.threshold_tokens) or (
@@ -308,9 +330,8 @@ class DelegateChildMixin:
         native = self._compress_lcm_bypassed_session(
             result, current_tokens=after, focus_topic=focus_topic, force=force
         )
-        if stored:
-            native = self._restore_child_user_rows(native, pinned)
-            self._set_child_cursor(native)
+        native = self._restore_child_user_rows(native, pinned)
+        self._set_child_cursor(native)
         self.compression_count = count_before + 1
         logger.info(
             "LCM delegate child %s compaction path=%s tokens=%d->%d%s",

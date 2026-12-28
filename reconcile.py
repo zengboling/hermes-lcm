@@ -810,6 +810,8 @@ class ReconcileMixin:
             session_count = self._store.get_session_count(self._session_id)
         except Exception as exc:  # pragma: no cover - defensive only
             logger.debug("LCM ingest cursor reconciliation count failed: %s", exc)
+            if self._owns_delegate_child():
+                raise  # the caller keeps the rows and retries
             return 0
         if session_count <= 0:
             placeholder_budget = self._load_generated_ignored_placeholder_hash_counts()
@@ -908,6 +910,9 @@ class ReconcileMixin:
         )
         if (
             not incoming_has_unproofed_raw_persisted_marker
+            # A child's list is never a stale snapshot; its known rows are
+            # recognized one by one, so new rows are not skipped with them.
+            and not self._owns_delegate_child()
             and self._is_suspicious_stale_no_overlap_snapshot(
                 incoming_identities,
                 stored_tail,

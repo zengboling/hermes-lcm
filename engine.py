@@ -133,6 +133,7 @@ from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
+from .child_pending import ChildPendingMixin
 from .child_session import CHILD_CONTINUE_NUDGE, DelegateChildMixin
 from .lifecycle_state import LifecycleState, LifecycleStateStore
 from .message_content import (
@@ -619,7 +620,7 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
-class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
+class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
     Automatic LCM compaction is routine background maintenance. Hosts that
@@ -675,6 +676,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
         self._assertion_extraction_last_error = ""
         self._assertion_extraction_last_model = ""
 
+        self._init_child_pending()  # closing half-open storage reads it
         db_path = self._resolve_db_path(hermes_home)
         self._bind_storage(db_path, hermes_home)
 
@@ -1032,6 +1034,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
 
     def _close_storage(self) -> None:
         """Best-effort close of currently bound SQLite helpers."""
+        self._abandon_child_pending()
         self._clear_session_end_evidence()
         for attr in (
             "_adaptive_retrieval",
@@ -1944,7 +1947,11 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             return False
         if self._bypasses_lcm_context_management() or self._session_ignored or self._session_stateless:
             return False
-        if self._ingest_cursor >= len(messages) and not self._ingest_cursor_needs_reconcile:
+        if (
+            self._ingest_cursor >= len(messages)
+            and not self._ingest_cursor_needs_reconcile
+            and not self._child_pending
+        ):
             return True
         conn = getattr(self._store, "_conn", None)
         failures_before = self._ingest_failure_count
@@ -2940,8 +2947,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             if boundary_reason == "compression" and old_session_id == previous_session_id != session_id:
                 # Before the auxiliary checks below: lineage would hand the
                 # new id over as stateless and strand the summary nodes.
-                self._owned_delegate_session_id = session_id
-                self._continue_compression_boundary(session_id, old_session_id, kwargs)
+                self._rotate_delegate_child(session_id, old_session_id, kwargs)
                 return
         requested_platform = str(kwargs.get("platform") or self._session_platform or "")
         same_binding_in_place_boundary = bool(
@@ -2968,9 +2974,12 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             # Older hosts send an end before the successful same-ID start.
             # Keep the existing cursor while validating/restoring only that
             # exact durable owner; ordinary bind_session can switch owners.
-            owner = self._lifecycle.resume_compression_session(
-                self._conversation_id, session_id, self._last_compacted_store_id,
-            )
+            if self._owns_delegate_child():
+                owner = self._resume_delegate_child(session_id)
+            else:
+                owner = self._lifecycle.resume_compression_session(
+                    self._conversation_id, session_id, self._last_compacted_store_id,
+                )
             # Hermes performs in-place compression by calling compress() and
             # then emitting a compression boundary with the same session id.
             # compress() has already rebased the cursor to its returned active
@@ -3294,10 +3303,13 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             self._last_overflow_recovery_failed = False
             self._last_condensation_suppressed_reason = ""
         self._apply_session_start_metadata(session_id, kwargs)
-        self._bind_lifecycle_state(
-            session_id,
-            conversation_id=kwargs.get("conversation_id"),
-        )
+        if self._owns_delegate_child():
+            self._bind_delegate_child(session_id)
+        else:
+            self._bind_lifecycle_state(
+                session_id,
+                conversation_id=kwargs.get("conversation_id"),
+            )
         self._schedule_ingest_cursor_reconciliation()
         self._log_session_filter_diagnostics()
 
@@ -3702,6 +3714,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
 
     # Older hosts declare None and discard the hook's return value.
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> SessionEndResult:  # type: ignore[override]
+        if session_id == self._session_id and self._owns_delegate_child() and not self._child_ending:
+            return self._end_delegate_child(session_id, messages)
         ended_generation = self._in_process_auxiliary_caller_generation(session_id)
         active_auxiliary_end = session_id in self._active_auxiliary_session_ids()
         if (
@@ -4709,10 +4723,15 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
         if not self._session_id or self._session_ignored or self._session_stateless:
             return
         try:
-            self._ingest_cursor_needs_reconcile = self._store.get_session_count(self._session_id) > 0
+            # Queued rows of a child count as stored: they are written first.
+            self._ingest_cursor_needs_reconcile = bool(self._child_pending) or (
+                self._store.get_session_count(self._session_id) > 0
+                or (self._owns_delegate_child() and bool(self._child_lane_session_ids()))
+            )
         except Exception as exc:  # pragma: no cover - defensive only
             logger.debug("LCM ingest cursor reconciliation probe failed: %s", exc)
-            self._ingest_cursor_needs_reconcile = False
+            # Unknown is not empty: a child then checks again before it writes.
+            self._ingest_cursor_needs_reconcile = self._owns_delegate_child()
 
     def _stored_row_externalized_text_parts_for_pattern_matching(self, msg: Dict[str, Any]) -> list[str]:
         ref_sources: list[str] = []
@@ -5501,6 +5520,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             )
             return self._redact_active_replay_messages(messages)
 
+        if self._owns_delegate_child() and not self._child_ingest_active:
+            return self._ingest_delegate_child(messages, _on_close_accounted)
         self._realign_child_cursor(messages)
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
@@ -5579,6 +5600,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
                 # replayed in front of the fresh tail); the tail itself was not
                 # matched, so everything after the scaffold is written again.
                 or self._last_ingest_reconciliation.get("reason") == "skipped scaffold-only prefix"
+                # A resumed child whose rows are stored under its earlier id.
+                or (self._ingest_cursor == 0 and self._owns_delegate_child())
             )
         cursor = min(max(self._ingest_cursor, 0), n)
         if cursor > 0:
@@ -6027,6 +6050,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
         once per extra occurrence, while a replay of rows that are already
         durable writes nothing.
         """
+        if self._owns_delegate_child():
+            return self._drop_stored_child_rows(rows, original_by_index)
         try:
             stored = self._stored_replay_dedupe_counts()
         except Exception as exc:  # fail open: persisting a duplicate beats losing a row
@@ -6034,7 +6059,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             return rows
         if not stored:
             return rows
-        if len(rows) < _REPLAY_DEDUPE_MIN_BATCH and not self._owns_delegate_child():
+        if len(rows) < _REPLAY_DEDUPE_MIN_BATCH:
             # A short ambiguous batch is indistinguishable from a deliberate
             # repeat of the last turn(s) (a resent message, a retried tool
             # call); the reconciliation contract stores it. The duplication
@@ -6057,11 +6082,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
             batch_counts[key] += 1
         skip_remaining = {key: min(count, stored.get(key, 0)) for key, count in batch_counts.items()}
         kept: list[tuple[int, Dict[str, Any]]] = []
-        # A resumed child replays a short list, so it is deduplicated at any size.
-        # Its last user row is the new instruction, even if it repeats an old one.
-        new_turn = rows[-1] if self._owns_delegate_child() and rows[-1][1].get("role") == "user" else None
         for key, row in keyed:
-            if row is not new_turn and skip_remaining.get(key, 0) > 0:
+            if skip_remaining.get(key, 0) > 0:
                 skip_remaining[key] -= 1
                 continue
             kept.append(row)
@@ -7837,6 +7859,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetSta
     # -- Lifecycle ---------------------------------------------------------
 
     def shutdown(self):
+        self._abandon_child_pending()
         self._clear_session_end_evidence()
         self._unregister_active_engine_binding()
         if self._adaptive_retrieval is not None:

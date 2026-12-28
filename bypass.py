@@ -22,6 +22,7 @@ from .model_routing import parse_lcm_model_override
 from .session_patterns import build_session_match_keys, matches_session_pattern
 from .tokens import count_messages_tokens
 
+TRIM_NOTICE_PREFIX = "[Context omitted:"
 logger = logging.getLogger(__name__)
 
 # The host retries by calling ``_generate_summary`` on itself. Only the outermost
@@ -603,7 +604,7 @@ class BypassMixin:
         marker = {
             "role": "user",
             "content": (
-                "[Context omitted: this session is ignored/stateless for LCM, "
+                f"{TRIM_NOTICE_PREFIX} this session is ignored/stateless for LCM, "
                 "and Hermes native compression was unavailable. Older messages "
                 "were dropped to keep the request within the model context window.]"
             ),
