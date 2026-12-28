@@ -198,6 +198,16 @@ def _source_filter_clause(column: str, source: str | None) -> tuple[str | None, 
     return f"{column} = ?", [normalized]
 
 
+# Delegate children keep their own LCM sessions. An unscoped search is a search
+# of the user's conversations, so child rows need an explicit scope to show up.
+DELEGATE_CHILD_SOURCE = "subagent"
+
+
+def hides_delegate_children(session_scope: Any, source: str | None, conversation_scope: Any = None) -> bool:
+    """Whether a search with these filters leaves delegate-child rows out."""
+    return session_scope is None and not (source or "").strip() and not conversation_scope
+
+
 def _conversation_filter_clause(column: str, conversation_id: str | None) -> tuple[str | None, list[str]]:
     normalized = _normalize_conversation_id_value(conversation_id)
     if not normalized:
@@ -1349,6 +1359,8 @@ class MessageStore:
         - ``session_id=None`` means all sessions; an empty string is treated as
           a literal session id
         - ``source`` limits which raw rows inside those sessions are eligible
+        - with no session, source or conversation filter, delegate-child rows are
+          left out; any of those filters makes them reachable
         - ``source='unknown'`` means the explicit unknown-source bucket, with
           legacy blank-source rows treated as equivalent for back-compat
         - ``conversation_id`` limits rows to one gateway conversation/session key
@@ -1400,6 +1412,9 @@ class MessageStore:
                 if source_clause:
                     where.append(source_clause)
                     args.extend(source_args)
+                if hides_delegate_children(session_id, source, conversation_id):
+                    where.append("COALESCE(m.source, '') <> ?")
+                    args.append(DELEGATE_CHILD_SOURCE)
                 if conversation_clause:
                     where.append(conversation_clause)
                     args.extend(conversation_args)
@@ -1509,6 +1524,9 @@ class MessageStore:
         if source_clause:
             where.append(source_clause)
             args.extend(source_args)
+        if hides_delegate_children(session_id, source, conversation_id):
+            where.append("COALESCE(source, '') <> ?")
+            args.append(DELEGATE_CHILD_SOURCE)
         conversation_clause, conversation_args = _conversation_filter_clause("conversation_id", conversation_id)
         if conversation_clause:
             where.append(conversation_clause)

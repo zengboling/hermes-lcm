@@ -84,8 +84,8 @@ def test_child_clone_receives_own_runtime_budget(prototype: LCMEngine, primed: b
         assert child.engine.base_url == "https://child.example.invalid"
         assert child.engine.context_length == 1_000_000
         assert child.engine.threshold_tokens == 220_000
-        assert child.engine._session_id == ""  # Auxiliary classification remains intact.
-        assert child.engine._thread_context_has_auxiliary_session("child")
+        assert child.engine._session_id == "child"  # The clone owns its own child.
+        assert child.engine._owns_delegate_child()
         assert (prototype.model, prototype.context_length, prototype.threshold_tokens, prototype._session_id) == before
     finally:
         child.engine.shutdown()
@@ -102,7 +102,6 @@ def test_child_compaction_gates_use_resolved_window(
         monkeypatch.setattr("hermes_lcm.compaction.count_messages_tokens", lambda _messages: tokens)
         assert child.gates(tokens) == (expected, expected)
         assert child.preflight(messages) is expected
-        assert child.engine._store.get_session_count("child") == 0
         assert child.engine._store.get_session_count("parent") == 0
     finally:
         child.engine.shutdown()
@@ -120,7 +119,8 @@ def test_child_pressure_reaches_host_fallback(prototype: LCMEngine, monkeypatch:
         fallback.compress.assert_called_once()
         assert fallback.update_model.call_args.kwargs["context_length"] == 1_000_000
         assert child.engine.compression_count == 1
-        assert child.engine._store.get_session_count("child") == 0
+        assert child.engine._store.get_session_count("child") == 2
+        assert child.engine._store.get_session_count("parent") == 0
     finally:
         child.engine.shutdown()
 
@@ -211,6 +211,11 @@ class DelegateRunFrame(ChildAgentFrame):
         self.engine.update_from_response({"prompt_tokens": tokens})
 
 
+class BackgroundReviewFrame(DelegateRunFrame):
+    log_prefix = property(lambda self: "", lambda self, value: None)
+    _memory_write_origin = "background_review"
+
+
 def test_delegate_fallback_pins_the_task_brief(prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list = []
     _stub_fallback(monkeypatch, calls)
@@ -225,9 +230,8 @@ def test_delegate_fallback_pins_the_task_brief(prototype: LCMEngine, monkeypatch
 def test_background_review_fallback_does_not_pin(prototype: LCMEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list = []
     _stub_fallback(monkeypatch, calls)
-    child = DelegateRunFrame(prototype)
-    child.log_prefix = ""
-    child._memory_write_origin = "background_review"
+    child = BackgroundReviewFrame(prototype)
+    assert not child.engine._owns_delegate_child()
     try:
         child.compress([{"role": "user", "content": "review"}], current_tokens=468_000)
         assert calls == [(468_000, False)]
@@ -243,7 +247,7 @@ def test_unknown_tokens_recounts_an_adopted_longer_transcript(
     child = DelegateRunFrame(prototype)
     try:
         child.usage(219_000)  # stale: from before the host adopted more rows
-        monkeypatch.setattr("hermes_lcm.compaction.count_messages_tokens", lambda _messages: 221_000)
+        monkeypatch.setattr("hermes_lcm.child_session.count_messages_tokens", lambda _messages: 221_000)
         child.compress([{"role": "user", "content": "brief"}], current_tokens=0)
         assert calls == [(221_000, True)]
     finally:

@@ -78,6 +78,8 @@ class CompactionMixin:
         if self._compression_boundary_cooldown_active():
             return False
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
+        if prompt_tokens is not None and self._owns_delegate_child():
+            self._bypass_gated_pressure = (self._session_id, tokens)
         if self._should_force_overflow_recovery(observed_tokens=tokens):
             return True
         if self.threshold_tokens <= 0:
@@ -89,7 +91,16 @@ class CompactionMixin:
         self._discard_session_end_handoff()
         self._refresh_config()
         if not self._should_compress_preflight(messages):
-            return False
+            # A child must shrink even when LCM has nothing eligible: compress()
+            # then takes the native path instead of overflowing.
+            if (
+                not self._owns_delegate_child()
+                or self._compression_boundary_cooldown_active()
+                or self.threshold_tokens <= 0
+                or count_messages_tokens(messages) < self.threshold_tokens
+            ):
+                return False
+            self._mark_preflight_compression_requested()
         self._arm_session_end_preflight(messages)
         return True
 
@@ -425,7 +436,8 @@ class CompactionMixin:
         self._begin_compaction_config()
         try:
             self._compress_boundary_marker = None
-            result = self._compress_impl(
+            run = self._compress_delegate_child if self._owns_delegate_child() else self._compress_impl
+            result = run(
                 messages,
                 current_tokens=current_tokens,
                 focus_topic=focus_topic,
@@ -853,7 +865,7 @@ class CompactionMixin:
                 # Pre-compaction extraction: best-effort, never blocks compaction.
                 # Use the same dependency-filtered view as summarization so ignored
                 # turns cannot leak through derived assistant/tool replies.
-                if self._config.extraction_enabled:
+                if self._config.extraction_enabled and not self._owns_delegate_child():
                     extraction_timeout = None
                     if threshold_full_sweep_active:
                         extraction_timeout = max(0.001, sweep_deadline - time.monotonic())
@@ -861,7 +873,7 @@ class CompactionMixin:
                         summary_input_chunk,
                         timeout_seconds=extraction_timeout,
                     )
-                if bool(
+                if not self._owns_delegate_child() and bool(
                     getattr(
                         self._config,
                         "assertion_extraction_enabled",

@@ -133,6 +133,7 @@ from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
 from .bypass import BypassMixin
+from .child_session import CHILD_CONTINUE_NUDGE, DelegateChildMixin
 from .lifecycle_state import LifecycleState, LifecycleStateStore
 from .message_content import (
     normalize_content_value,
@@ -618,7 +619,7 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
-class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
+class LCMEngine(ConfigReloadMixin, DelegateChildMixin, CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
     Automatic LCM compaction is routine background maintenance. Hosts that
@@ -871,6 +872,11 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         self._compression_boundary_active_placeholder_digest_ordinals: dict[str, set[int]] = {}
         self._compression_boundary_stored_placeholder_digest_counts: dict[str, int] = {}
         self._thread_context = threading.local()
+        # Set by clone_for_agent(); only such a private runtime may own a child.
+        self._is_agent_clone = False
+        self._owned_delegate_session_id = ""
+        self._child_cursor_anchor: tuple | None = None
+        self._host_requested_tools = False
         self._auxiliary_session_ids: set[str] = set()
         self._auxiliary_lineage_session_ids: set[str] = set()
         self._auxiliary_last_prompt_tokens: dict[str, int] = {}
@@ -944,6 +950,7 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         # durable metadata.  Compatible hosts call update_model() on the clone
         # before binding it; hosts that bind only through on_session_start()
         # must still be able to replace the copied prototype route.
+        clone._is_agent_clone = True
         clone._update_model_pending_session_start = False
         clone._lcm_current_start_allows_bypass_lineage = False
         if self._config_reload_enabled:
@@ -1863,7 +1870,7 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         reclassifying sessions after real data has already been stored.
         """
         session_id = str(self._session_id or "")
-        if not session_id:
+        if not session_id or self._owns_delegate_child():
             return False
         if self._session_ignored or self._session_stateless or self._thread_context_stateless():
             return False
@@ -2352,7 +2359,7 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         return resolve_fresh_tail_boundary(
             messages,
             fresh_tail_count=self._config.fresh_tail_count,
-            fresh_tail_max_tokens=self._config.fresh_tail_max_tokens,
+            fresh_tail_max_tokens=self._effective_fresh_tail_max_tokens(),
         )
 
     def _fresh_tail_start(self, messages: List[Dict[str, Any]]) -> int:
@@ -2926,6 +2933,15 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         previous_conversation_id = self._conversation_id
         requested_conversation_id = str(kwargs.get("conversation_id") or session_id)
         self._lcm_current_start_allows_bypass_lineage = False
+        if self._owns_delegate_child():
+            # The child's lane is its own; never follow a lane from its parent.
+            kwargs.pop("conversation_id", None)
+            if boundary_reason == "compression" and old_session_id == previous_session_id != session_id:
+                # Before the auxiliary checks below: lineage would hand the
+                # new id over as stateless and strand the summary nodes.
+                self._owned_delegate_session_id = session_id
+                self._continue_compression_boundary(session_id, old_session_id, kwargs)
+                return
         requested_platform = str(kwargs.get("platform") or self._session_platform or "")
         same_binding_in_place_boundary = bool(
             boundary_reason == "compression"
@@ -3224,7 +3240,10 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
             self._continue_compression_boundary(session_id, old_session_id, kwargs)
             return
 
-        if self._is_live_auxiliary_child_session(session_id, previous_session_id, kwargs):
+        if self._claim_delegate_child(session_id, platform=str(kwargs.get("platform") or "")):
+            kwargs.pop("conversation_id", None)
+            logger.info("LCM delegate child %s has its own session in LCM", session_id)
+        elif self._is_live_auxiliary_child_session(session_id, previous_session_id, kwargs):
             explicit_parent_id = str(kwargs.get("parent_session_id") or "")
             preserve_foreground_reuse_marker = bool(
                 (
@@ -4291,6 +4310,7 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         return self.carry_over_new_session_context(old_session_id, new_session_id)
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        self._host_requested_tools = True
         schemas = [
             LCM_GREP,
             LCM_RECALL,
@@ -4596,7 +4616,7 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         # initialize the child's own fresh clone. Clones have no bound session;
         # dropping this update leaves an unconfigured prototype's clone at a
         # zero threshold, disabling even bypass/host-fallback compaction.
-        if parent_session_id and self._session_id:
+        if parent_session_id and self._session_id and not self._owns_delegate_child():
             logger.debug(
                 "LCM model update ignored for auxiliary child of %s",
                 parent_session_id,
@@ -4854,6 +4874,8 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
         """Return true for active-context scaffolding that should not be re-ingested."""
         role = str(msg.get("role") or "")
         content = normalize_content_value(msg.get("content")) or ""
+        if role == "user" and content == CHILD_CONTINUE_NUDGE:
+            return True
         if role == "system":
             return (
                 "[Note: This conversation uses Lossless Context Management (LCM)." in content
@@ -5478,6 +5500,7 @@ class LCMEngine(ConfigReloadMixin, CompactionMixin, ResetStateMixin, ReconcileMi
             )
             return self._redact_active_replay_messages(messages)
 
+        self._realign_child_cursor(messages)
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else cursor

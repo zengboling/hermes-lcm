@@ -1341,6 +1341,35 @@ class VectorStore:
         )
         return rowids, loaded_ids, kinds, matrix
 
+    def _hide_delegate_children(
+        self,
+        where: list[str],
+        args: list[object],
+        *,
+        session_column: str | None = None,
+        source: str | None,
+        conversation_ids: Sequence[str] | None,
+    ) -> None:
+        """Leave delegate-child content out of an unscoped search.
+
+        Summaries carry no source of their own, so they are matched through the
+        session that owns them (``session_column``); chunks use their message.
+        """
+        from .store import DELEGATE_CHILD_SOURCE, hides_delegate_children
+
+        if not hides_delegate_children(None, source, conversation_ids is not None):
+            return
+        if not {"source", "session_id"} <= set(self._table_columns("messages")):
+            return
+        if session_column is None:
+            where.append("COALESCE(m.source, '') <> ?")
+        else:
+            where.append(
+                f"{session_column} NOT IN (SELECT session_id FROM messages "
+                "WHERE source = ? AND session_id IS NOT NULL)"
+            )
+        args.append(DELEGATE_CHILD_SOURCE)
+
     def _bounded_candidate_ids(
         self,
         identity_hash: str,
@@ -1400,6 +1429,9 @@ class VectorStore:
         if until is not None:
             where.append(f"{recency_expr} <= ?")
             args.append(float(until))
+        self._hide_delegate_children(
+            where, args, session_column="sn.session_id", source=source, conversation_ids=conversation_ids
+        )
         args.append(int(limit))
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
@@ -1824,6 +1856,7 @@ class VectorStore:
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
+        self._hide_delegate_children(where, args, source=source, conversation_ids=conversation_ids)
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = m.session_id"
@@ -1877,6 +1910,9 @@ class VectorStore:
         if until is not None:
             where.append(f"{recency_expr} <= ?")
             args.append(float(until))
+        self._hide_delegate_children(
+            where, args, session_column="sn.session_id", source=None, conversation_ids=conversation_ids
+        )
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (
                 f"JOIN {conversation_table} c ON c.id = sn.session_id"
@@ -2633,6 +2669,7 @@ class VectorStore:
         if source is not None:
             where.append("m.source = ?")
             args.append(str(source))
+        self._hide_delegate_children(where, args, source=source, conversation_ids=conversation_ids)
         args.append(int(limit))
         with self._optional_temp_id_table(conversation_ids) as conversation_table:
             conversation_join = (

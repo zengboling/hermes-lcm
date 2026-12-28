@@ -98,10 +98,10 @@ class AuxiliarySessionMixin:
     def _thread_context_session_id(self) -> str:
         stack = self._sync_thread_context_current_auxiliary()
         stack_session_id = self._in_process_auxiliary_session_id_from_stack()
-        if stack_session_id:
-            return stack_session_id
-        if stack:
-            return stack[-1]
+        current = stack_session_id or (stack[-1] if stack else "")
+        # A clone that owns a delegate child is not a side channel to itself.
+        if current and not (current == self._session_id and self._owns_delegate_child()):
+            return current
         return ""
 
     def _current_auxiliary_prompt_tokens(self, session_id: str) -> int:

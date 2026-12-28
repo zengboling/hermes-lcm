@@ -78,6 +78,8 @@ class BypassMixin:
             return "ignored session"
         if self._session_stateless:
             return "stateless session"
+        if self._owns_delegate_child():
+            return "delegate child"
         return "active session"
 
     def _bypass_lcm_session_id(self) -> str:
@@ -293,7 +295,9 @@ class BypassMixin:
         # Hermes pins a delegate's brief only when the child's engine is its own
         # ContextCompressor. This one stands in for it, so pin here as well:
         # otherwise a steer replaces the brief as the turn compaction restates.
-        if self._in_process_caller_is_delegate_child(self._bypass_lcm_session_id()):
+        if self._owns_delegate_child() or self._in_process_caller_is_delegate_child(
+            self._bypass_lcm_session_id()
+        ):
             compressor.pin_task_turn = True
         update_model = getattr(compressor, "update_model", None)
         context_length = self.context_length or self.raw_context_length
@@ -618,7 +622,8 @@ class BypassMixin:
         """Delegate ignored/stateless context bounding without writing to LCM."""
         reason = self._bypass_lcm_reason()
         session_id = self._bypass_lcm_session_id()
-        self._remember_lcm_bypass_message_prefix(session_id, messages)
+        if not self._owns_delegate_child():
+            self._remember_lcm_bypass_message_prefix(session_id, messages)
         observed_tokens = current_tokens if current_tokens and current_tokens > 0 else count_messages_tokens(messages)
         force_overflow = self._should_force_overflow_recovery(
             observed_tokens=observed_tokens,

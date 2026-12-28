@@ -128,6 +128,7 @@
       "version_policy": "Hermes Agent >=0.16,<1; without it a no-op child compaction falls back to tail trimming",
       "imported_api": [
         "session_rules.turns._INFLIGHT_TASK_REPLAY_HEADER",
+        "session_rules.turns._is_context_summary_message",
         "session_rules.turns.drop_stale_api_content",
         "session_rules.turns.record_absorbed_message"
       ]

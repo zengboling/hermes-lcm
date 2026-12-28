@@ -491,6 +491,8 @@ def register(ctx):
                 if active_engine is None or getattr(active_engine, "name", None) != "lcm":
                     return None
                 _note_persisting_turn(session_id, payload.get("turn_id"))
+                if active_engine._owns_delegate_child() and not active_engine._host_requested_tools:
+                    return None  # this child has no lcm_* tools to be told about
                 return _pre_llm_context(active_engine, recall_policy, payload)
 
             register_hook("pre_llm_call", _on_pre_llm_call)
