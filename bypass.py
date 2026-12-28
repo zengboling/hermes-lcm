@@ -408,13 +408,18 @@ class BypassMixin:
             return None
         content = original
         for text, restated, row in rows:
+            uid = row.get("message_uid")
+            known = {brief.get("message_uid"), *(brief.get("_absorbed_message_uids") or [])} - {None}
+            # Without uids on both sides, a restated row counts as a copy.
+            copy_of_known = uid in known if uid and known else restated
             record_absorbed_message(brief, row)
-            if not text or (restated and content.endswith(text)):
+            if not text or (copy_of_known and content.endswith(text)):
                 continue
-            # A repeat is the newest instruction again: move it last, so it still
-            # overrides whatever was said in between.
-            if text.startswith(STEER_MARKER_OPEN):
-                content = content.replace(f"\n\n{text}", "")
+            # The host restates the newest instruction: move that copy last, so it
+            # still overrides the rest. A repeat sent by the user is a new turn.
+            if copy_of_known and text.startswith(STEER_MARKER_OPEN):
+                head, found, rest = content.rpartition(f"\n\n{text}")
+                content = head + rest if found else content
             content = f"{content}\n\n{text}"
         if content != original:
             brief["content"] = content

@@ -394,7 +394,7 @@ def test_steer_fold_keeps_the_newest_instruction_last(host_markers: None) -> Non
     messages = [_user("Read the files. Then stop.")]
     for steer in (json_steer, yaml_steer, json_steer):
         messages = fold(_FoldCompressor(), [*messages, _user(steer)])
-    assert messages == [_user(f"Read the files. Then stop.\n\n{yaml_steer}\n\n{json_steer}")]
+    assert messages == [_user(f"Read the files. Then stop.\n\n{json_steer}\n\n{yaml_steer}\n\n{json_steer}")]
     restated = _user(f"{_REPLAY_HEADER}\n{yaml_steer}")
     assert fold(_FoldCompressor(), [*messages, restated])[0]["content"].endswith(f"{json_steer}\n\n{yaml_steer}")
     # A plain follow-up is a new turn even when the brief already contains its text.

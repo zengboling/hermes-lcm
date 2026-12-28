@@ -54,6 +54,13 @@ def _is_host_summary_row(message: Dict[str, Any]) -> bool:
     return bool(_is_context_summary_message(message))
 
 
+def _row_uids(row: Dict[str, Any]) -> set[str]:
+    """The uid of a row and of every turn the host or the steer fold merged into it."""
+    absorbed = row.get("_absorbed_message_uids")
+    uids = [row.get("message_uid"), *(absorbed if isinstance(absorbed, list) else [])]
+    return {uid for uid in uids if isinstance(uid, str) and uid}
+
+
 def _excerpt(tool_name: str, tool_args: str, row: Dict[str, Any]) -> str:
     """Head and tail of a tool result, in the host's own format when available."""
     content = row["content"]
@@ -197,7 +204,10 @@ class DelegateChildMixin:
             # The native fallback restates the task after its summary.
             if pinned and header and content.lstrip().startswith(header):
                 text = content.lstrip().removeprefix(header).strip()
-                if any(text in (normalize_content_value(row.get("content")) or "") for row in pinned):
+                uid = message.get("message_uid")
+                known = {u for row in pinned for u in _row_uids(row)}
+                same = not uid or uid in known or not known
+                if same and any(text in (normalize_content_value(row.get("content")) or "") for row in pinned):
                     continue
             pinned.append(message)
         return rest, pinned
@@ -214,22 +224,83 @@ class DelegateChildMixin:
                 body.insert(1, {"role": "user", "content": CHILD_CONTINUE_NUDGE})
         return [*compacted[:lead], *pinned, *body]
 
-    @staticmethod
     def _restore_child_user_rows(
-        messages: List[Dict[str, Any]], pinned: List[Dict[str, Any]]
+        self, messages: List[Dict[str, Any]], pinned: List[Dict[str, Any]], before: List[Dict[str, Any]]
     ) -> List[Dict[str, Any]]:
-        """Put back pinned rows the native compressor summarized; it keeps only the brief."""
-        kept = "\n".join(
-            normalize_content_value(m.get("content")) or "" for m in messages if m.get("role") == "user"
-        )
-        lost = [row for row in pinned if (normalize_content_value(row.get("content")) or "").strip() not in kept]
-        if not lost:
+        """Put back user turns the native compressor summarized; it keeps only the brief.
+
+        *before* is the list it was given. Turns are told apart by message uid.
+        Without one, equal texts are counted, so two identical steers stay two.
+        """
+        pinned_ids = {id(row) for row in pinned}
+        turns = [
+            row
+            for row in before
+            if row.get("role") == "user"
+            and (
+                id(row) in pinned_ids
+                or not (
+                    _is_host_summary_row(row)
+                    or self._is_child_scaffold_row(row)
+                    or self._is_replayed_context_scaffold_message(row)
+                )
+            )
+        ]
+        if not pinned:
+            turns = turns[1:]  # nothing was pinned, so the brief is the host's to keep
+        header = _host_replay_header()
+        kept: List[tuple[int, str, set[str]]] = []
+        for index, row in enumerate(messages):
+            if row.get("role") != "user":
+                continue
+            text = normalize_content_value(row.get("content")) or ""
+            if index and _is_host_summary_row(row):
+                # Only what the host restates after its summary is the user's.
+                text = text.rpartition(header)[2] if header and header in text else ""
+            kept.append((index, text, _row_uids(row)))
+
+        # Newest first: the native compressor keeps the newest turns, so an
+        # unmatched repeat is the older one.
+        found: Dict[int, int] = {}
+        used: Dict[int, List[tuple[int, int]]] = {}
+        for at in range(len(turns) - 1, -1, -1):
+            text = (normalize_content_value(turns[at].get("content")) or "").strip()
+            if header and text.startswith(header):
+                text = text.removeprefix(header).strip()
+            if not text:
+                found[at] = -1
+                continue
+            uid = turns[at].get("message_uid")
+            by_uid = [entry for entry in reversed(kept) if uid and uid in entry[2]]
+            for index, body, uids in by_uid or [entry for entry in reversed(kept) if not (uid and entry[2])]:
+                spans = [
+                    match.span(1)
+                    for match in re.finditer(rf"(?:\A|\n)\s*({re.escape(text)})(?=\s*(?:\n|\Z))", body)
+                    if all(match.end(1) <= s or match.start(1) >= e for s, e in used.get(index, []))
+                ]
+                if spans:
+                    used.setdefault(index, []).append(spans[-1])
+                    found[at] = index
+                    break
+        if len(found) == len(turns):
             return messages
+
+        # Each lost turn goes right behind the turn that preceded it.
         first_user = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
-        at = 0 if first_user is None else first_user + 1
-        if first_user is None and messages and messages[0].get("role") == "system":
-            at = 1
-        return [*messages[:at], *lost, *messages[at:]]
+        position = 1 if messages and messages[0].get("role") == "system" else 0
+        if first_user is not None:
+            position = first_user + 1
+        inserts: Dict[int, List[Dict[str, Any]]] = {}
+        for at, row in enumerate(turns):
+            if at in found:
+                position = max(position, found[at] + 1)
+            else:
+                inserts.setdefault(position, []).append(row)
+        result: List[Dict[str, Any]] = []
+        for index in range(len(messages) + 1):
+            result.extend(inserts.get(index, []))
+            result.extend(messages[index : index + 1])
+        return result
 
     def _excerpt_child_tool_results(
         self, messages: List[Dict[str, Any]], target_tokens: Optional[int]
@@ -415,7 +486,7 @@ class DelegateChildMixin:
         native = self._compress_lcm_bypassed_session(
             result, current_tokens=after, focus_topic=focus_topic, force=force
         )
-        native = self._restore_child_user_rows(native, pinned)
+        native = self._restore_child_user_rows(native, pinned, result)
         self._set_child_cursor(native)
         self.compression_count = count_before + 1
         logger.info(
