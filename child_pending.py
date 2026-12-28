@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List
@@ -22,6 +23,14 @@ from .message_content import normalize_content_value
 from .sqlite_util import _sqlite_busy_timeout_ms, _temporary_sqlite_busy_timeout
 
 logger = logging.getLogger(__name__)
+
+# The end of a shortened result, or the frame around an excerpt.
+_SHORTENED_RESULT_RE = re.compile(
+    r" — full result: [^\r\n]*cache/pruned/[A-Za-z0-9_.-]+(?=\s|\Z)"
+    r"| output demoted at compaction — [\d,]+ chars preserved in session history\."
+    r"|\n--- end of head / start of tail ---\n"
+    r"|\[full result is stored in LCM, tool_call_id [^\]\r\n]*\]\Z"
+)
 
 _RETRY_FIRST_SECONDS = 5.0
 _RETRY_MAX_SECONDS = 60.0
@@ -341,6 +350,12 @@ class ChildPendingMixin:
             or stored_text.startswith(text)
             # Put in by the sanitizer for a call whose result was dropped.
             or text.startswith("[Result from earlier conversation")
+            # An excerpt or archive stub, from this plugin or from the host.
+            or (
+                text.startswith("[")
+                and len(text) < len(stored_text)
+                and _SHORTENED_RESULT_RE.search(text) is not None
+            )
         )
 
     def _drop_stored_child_rows(
