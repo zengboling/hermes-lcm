@@ -659,6 +659,64 @@ def test_newer_requests_win_when_not_all_fit(engine) -> None:
     assert first["store_id"] in node.source_ids
 
 
+@pytest.mark.parametrize("note", ["continue", "NEW NOTE"])
+@pytest.mark.parametrize("mode", ["same", "before", "after", "batch", "lock", "partial", "repeat", "no_uid"])
+def test_growing_user_anchor(make, monkeypatch, note, mode):
+    import sqlite3
+
+    engine = make()
+    source = stopped_turn(False)
+    live = tighten(engine, source)
+    if mode == "before":
+        engine, live = reopen(make, live)
+    engine.ingest(live)
+    if mode == "no_uid":
+        for row in live:
+            row.pop("message_uid", None)
+    expected = [source[0]["content"], "continue"]
+    for i in range(3 if mode == "repeat" else 1):
+        live.append(user(note, f"u{i + 3}"))
+        expected.append(note)
+        if mode == "no_uid":
+            prefix = "\n\n".join(expected[:-1])
+            live[-3:] = [{"role": "user", "content": prefix + "\n\n" + note, "_merged_turn_prefix": prefix}]
+        else:
+            live = merge_users(live)
+        if mode == "after":
+            engine, live = reopen(make, live)
+        if mode not in {"batch", "lock", "partial"}:
+            engine.ingest(live)
+            assert counts(engine)["users"] == expected
+    live.append({"role": "assistant", "content": "Okay"})
+    if mode == "lock":
+        engine._store._conn.execute("PRAGMA busy_timeout=20")
+        lock = sqlite3.connect(engine._store.db_path)
+        try:
+            lock.execute("BEGIN IMMEDIATE")
+            engine.ingest(live)
+            assert "locked" in engine._last_ingest_error
+        finally:
+            lock.close()
+    if mode == "partial":
+        append = engine._store._append_protected_batch
+
+        def partial(sid, rows, estimates, **kw):
+            append(sid, rows[:1], estimates[:1], **kw)
+            raise OSError("after first row")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(engine._store, "_append_protected_batch", partial)
+            engine.ingest(live)
+            assert "after first row" in engine._last_ingest_error
+    for step in range(3):
+        if step == 2:
+            engine, live = reopen(make, live)
+        engine.ingest(live)
+        rows = stored(engine)
+        assert len(rows) == len(expected) + 5
+        assert [r["content"] for r in rows if r["role"] == "user" or r["content"] == "Okay"] == [*expected, "Okay"]
+
+
 def test_an_answered_request_is_not_put_back(engine) -> None:
     messages = [user("Old task.", "u1"), *group("huge", 88_000), {"role": "assistant", "content": "Done."}, user("continue", "u2")]
     live = tighten(engine, messages)

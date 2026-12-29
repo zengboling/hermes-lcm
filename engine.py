@@ -5533,7 +5533,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         if self._owns_delegate_child() and not self._child_ingest_active:
             return self._ingest_delegate_child(messages, _on_close_accounted)
         self._realign_child_cursor(messages)
-        self._realign_tight_cursor(messages)
+        merged_boundary = self._realign_tight_cursor(messages)
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else cursor
@@ -5578,9 +5578,11 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         # scaffold-only prefix" (cursor past leading summary scaffolding only).
         # Normal appends never consult the store-side dedupe below.
         replay_dedupe_armed = False
-        # A new engine does not know which rows of a tightened list are stored,
-        # and the list is too short for the dedupe below.
-        tight_replay = (self._ingest_cursor_needs_reconcile or cursor == 0) and self._is_tightened_context(messages)
+        # A new engine or a merge across the cursor needs part-level replay.
+        # Keep the cursor at zero until the write succeeds (including retries).
+        tight_replay = merged_boundary or (
+            (self._ingest_cursor_needs_reconcile or cursor == 0) and self._is_tightened_context(messages)
+        )
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5901,7 +5903,10 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             if not messages_to_store_with_index:
                 self._ingest_cursor = n
                 self._anchor_child_cursor(messages)
-                self._move_tight_anchor(messages)
+                if tight_replay:
+                    self._anchor_tight_cursor(messages)
+                else:
+                    self._move_tight_anchor(messages)
                 self._compression_boundary_ingest_pending = False
                 self._compression_boundary_active_placeholder_digest_budget = {}
                 self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -5971,7 +5976,10 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         # (maintainer #388 P1).
         self._ingest_cursor = n
         self._anchor_child_cursor(messages)
-        self._move_tight_anchor(messages)
+        if tight_replay:
+            self._anchor_tight_cursor(messages)
+        else:
+            self._move_tight_anchor(messages)
         self._compression_boundary_ingest_pending = False
         self._compression_boundary_active_placeholder_digest_budget = {}
         self._compression_boundary_active_placeholder_digest_ordinals = {}

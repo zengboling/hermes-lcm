@@ -257,23 +257,39 @@ class MainTightMixin:
         if self._main_cursor_anchor is not None:
             self._main_cursor_anchor = self._tight_anchor(messages)
 
-    def _realign_tight_cursor(self, messages: List[Dict[str, Any]]) -> None:
+    def _realign_tight_cursor(self, messages: List[Dict[str, Any]]) -> bool:
         """Re-find the last stored row after the host edited a tightened list.
 
         It may merge two user rows or put a reply back, also after the first
         ingest. A cursor kept as a length would then skip a new row or store an
-        old one again.
+        old one again. Return True when the boundary is inside a row and
+        the store must decide which parts are new, including on retry.
         """
         anchor = self._main_cursor_anchor
         if anchor is None or self._owns_delegate_child() or self._ingest_cursor_needs_reconcile:
-            return
+            return False
         key, uids = anchor
+        if not self._ingest_cursor:
+            return self._is_tightened_context(messages)
         expected = self._ingest_cursor - 1
+        if key[0] == "user":
+            # The host folds adjacent turns into one row. Even an exact
+            # text match elsewhere must not hide the anchor's new suffix.
+            for row in messages:
+                if row.get("role") != "user" or self._child_row_key(row) == key:
+                    continue
+                prefix = row.get("_merged_turn_prefix")
+                if (uids and uids < _row_uids(row)) or (
+                    self._tight_merge_prefix(row) and (prefix == key[3] or prefix.endswith("\n\n" + key[3]))
+                ):
+                    self._ingest_cursor = 0
+                    return True
         found = [i for i, message in enumerate(messages) if self._child_row_key(message) == key]
         if not found and uids:  # merged into the user row before it
             found = [i for i, message in enumerate(messages) if uids <= _row_uids(message)]
         if found:
             self._ingest_cursor = min(found, key=lambda i: abs(i - expected)) + 1
+        return False
 
     # -- a new engine on a tightened list ----------------------------------
 
@@ -326,6 +342,12 @@ class MainTightMixin:
         role, result_id, calls, text = self._child_row_key(row)
         return role, result_id, calls, self._replay_dedupe_text(row.get("content")) if text else ""
 
+    @staticmethod
+    def _tight_merge_prefix(row: Dict[str, Any]) -> bool:
+        """A host merge witness survives even when there are no message UIDs."""
+        prefix, content = row.get("_merged_turn_prefix"), row.get("content")
+        return bool(isinstance(prefix, str) and prefix and isinstance(content, str) and content.startswith(prefix + "\n\n"))
+
     def _tight_row_parts(
         self, row: Dict[str, Any], original: Dict[str, Any], known: Counter
     ) -> List[tuple[tuple, str]]:
@@ -334,7 +356,9 @@ class MainTightMixin:
         if key not in known and self._tight_row_key(original) in known:
             key = self._tight_row_key(original)
         content = row.get("content")
-        if key in known or row.get("role") != "user" or not isinstance(content, str) or len(_row_uids(original)) < 2:
+        if key in known or row.get("role") != "user" or not isinstance(content, str) or (
+            len(_row_uids(original)) < 2 and not self._tight_merge_prefix(original)
+        ):
             return [(key, "")]
         parts: List[tuple[tuple, str]] = []
         fresh: List[str] = []
@@ -403,8 +427,6 @@ class MainTightMixin:
         self, rows: List[tuple[int, Dict[str, Any]]], *, original_by_index: List[Dict[str, Any]]
     ) -> List[tuple[int, Dict[str, Any]]]:
         """Rows of a tightened list that the store lacks, for an engine that did not build the list."""
-        # From here on this engine follows the host's edits like the one that built the list.
-        self._main_cursor_anchor = self._tight_anchor(original_by_index)
         lead = self._leading_anchor_count(original_by_index)
         rows = [
             (index, row) for index, row in rows
