@@ -219,6 +219,7 @@ class MainTightMixin:
             tail_count = self._tight_plan(result, after)
             if tail_count is not None:
                 tight = self._run_tight_pass(messages, result, after, tail_count, focus_topic, force)
+            tight = self._excerpt_oversized_group(tight, observed - before_tokens)
         except Exception:
             # Every row is stored and *result* is still complete.
             self._rollback_child_storage()
@@ -289,3 +290,29 @@ class MainTightMixin:
         if self._last_compression_status != "compacted":
             return result
         return self._tight_layout(compacted, pinned, tail_count)
+
+    def _excerpt_oversized_group(
+        self, messages: List[Dict[str, Any]], overhead: int
+    ) -> List[Dict[str, Any]]:
+        """Shorten the newest results only if the request could not be sent at all.
+
+        Between the threshold and the window they stay verbatim: the request
+        still fits, and the next pass can summarize them.
+        """
+        if self.context_length <= 0 or count_messages_tokens(messages) + overhead < self.context_length:
+            return messages
+        store_ids = self._get_store_id_map_for_messages(messages)
+        shortened = self._excerpt_child_tool_results(messages, max(1, self.threshold_tokens - overhead))
+        rows = list(messages)
+        for index, row in enumerate(shortened):
+            store_id = store_ids.get(id(messages[index]))
+            if row is messages[index] or store_id is None:
+                continue  # never shorten a row whose original is not in the store
+            rows[index] = {
+                **row,
+                "content": f"{row['content']}\n[LCM has the full result: lcm_expand(store_id={store_id})]",
+            }
+        if rows != messages and self._last_compression_status != "compacted":
+            self._last_compression_status = "sanitized"
+            self._last_compression_noop_reason = ""
+        return rows

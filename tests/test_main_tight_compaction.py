@@ -208,6 +208,20 @@ def test_multimodal_and_reasoning_rows_survive(engine) -> None:
     assert result[-2]["reasoning_content"] == "newest thought"
 
 
+def test_group_larger_than_the_window_leaves_an_excerpt_and_a_pointer(engine) -> None:
+    messages = [user("Go.", "u1"), *group("a", 10_000), *group("huge", 120_000, 1_000)]
+    original = messages[-2]["content"]
+    result = engine.compress(messages, current_tokens=pressure(messages))
+    assert pressure(result) < THRESHOLD
+    assert_paired(result)
+    row = result[-2]
+    assert "START-call-huge-0" in row["content"] and "END-call-huge-0" in row["content"]
+    assert result[-1] == messages[-1], "a small result next to it is not touched"
+    saved = next(r for r in stored(engine) if r.get("tool_call_id") == "call-huge-0")
+    assert saved["content"] == original
+    assert f"lcm_expand(store_id={saved['store_id']})" in row["content"]
+
+
 def test_group_between_threshold_and_window_stays_verbatim(engine) -> None:
     messages = [user("Go.", "u1"), *group("a", 8_000), *group("large", 78_000)]
     assert THRESHOLD <= pressure(messages[:1] + messages[3:]) < WINDOW

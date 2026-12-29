@@ -355,7 +355,7 @@ class DelegateChildMixin:
             for index in changed:
                 mark_unread_excerpt(archived[index])
         except Exception:
-            logger.warning("LCM could not archive shortened results of child %s", self._session_id, exc_info=True)
+            logger.warning("LCM could not archive shortened results of session %s", self._session_id, exc_info=True)
         result = list(rows)
         for index in changed:
             row = archived[index]
@@ -364,7 +364,7 @@ class DelegateChildMixin:
                 note = f" [full result is stored in LCM, tool_call_id {rows[index].get('tool_call_id')}]"
                 row = {**rows[index], "content": rows[index]["content"] + note}
             result[index] = row
-        logger.info("LCM shortened %d oversized tool results of delegate child %s", len(changed), self._session_id)
+        logger.info("LCM shortened %d oversized tool results of session %s", len(changed), self._session_id)
         return result
 
     def _child_observed_tokens(self, messages: List[Dict[str, Any]], current_tokens: Optional[int]) -> int:
