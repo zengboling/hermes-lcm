@@ -1175,4 +1175,5 @@ class ReconcileMixin:
                 ids_by_message_id[id(msg)] = candidates[match_idx]["store_id"]
                 store_idx = match_idx + 1
 
+        self._map_shortened_results(messages, ids_by_message_id)
         return ids_by_message_id

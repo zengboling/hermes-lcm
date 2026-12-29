@@ -240,28 +240,37 @@ class MainTightMixin:
         lead = self._leading_anchor_count(messages)
         if len(messages) > lead and self._opens_tightened_context(messages[lead]):
             return True
-        return any(self._is_shortened_result(message) for message in messages)
+        return any(self._shortened_result_store_id(message) is not None for message in messages)
 
-    def _is_shortened_result(self, message: Dict[str, Any]) -> bool:
+    def _shortened_result_store_id(self, message: Dict[str, Any]) -> Optional[int]:
+        """Store id of the original that a shortened result names, if it is really its original."""
         content = message.get("content")
         if message.get("role") != "tool" or not isinstance(content, str):
-            return False
+            return None
         note = _FULL_RESULT_RE.search(content)
         if note is None:
-            return False
+            return None
+        store_id = int(note.group(1))
         try:
-            row = self._store.get_batch([int(note.group(1))]).get(int(note.group(1)))
+            row = self._store.get_batch([store_id]).get(store_id)
         except Exception:
             logger.warning("LCM could not look up a shortened result", exc_info=True)
-            return False
-        return (
-            row is not None
-            and row["tool_call_id"] == message.get("tool_call_id")
-            and (
-                row["session_id"] == self._session_id
-                or bool(row["conversation_id"]) and row["conversation_id"] == self._conversation_id
-            )
-        )
+            return None
+        if row is None or row["tool_call_id"] != message.get("tool_call_id"):
+            return None
+        same_conversation = bool(row["conversation_id"]) and row["conversation_id"] == self._conversation_id
+        return store_id if row["session_id"] == self._session_id or same_conversation else None
+
+    def _map_shortened_results(self, messages: List[Dict[str, Any]], ids_by_message_id: Dict[int, int]) -> None:
+        """Map shortened results too: their text no longer equals the stored row.
+
+        Without this the summary node would not list the original as a source.
+        """
+        for message in messages:
+            if id(message) not in ids_by_message_id:
+                store_id = self._shortened_result_store_id(message)
+                if store_id is not None and store_id > self._last_compacted_store_id:
+                    ids_by_message_id[id(message)] = store_id
 
     def _tight_row_key(self, row: Dict[str, Any]) -> tuple:
         """Identity of a live or stored row. Results go by call id: a kept one may be an excerpt."""

@@ -578,3 +578,20 @@ def test_new_engine_on_a_tightened_list_without_a_user_row(make) -> None:
     engine, live = reopen(make, live)
     engine.ingest([*live, {"role": "assistant", "content": "Done."}])
     assert counts(engine)["total"] == len(messages) + 1
+
+
+@pytest.mark.parametrize("new_engine", [False, True])
+def test_the_node_lists_the_original_of_a_shortened_result(make, new_engine) -> None:
+    messages = [user("Go.", "u1"), *group("huge", 60_000, 60_000, 500)]
+    engine = make()
+    live = tighten(engine, messages)
+    if new_engine:
+        engine, live = reopen(make, live)
+    live = tighten(engine, [*live, *group("next", 60_000)])
+    rows = {r["tool_call_id"]: r for r in stored(engine) if r["role"] == "tool"}
+    [node] = engine._dag.get_session_nodes(SID)
+    wanted = [rows[f"call-huge-{i}"] for i in range(3)]
+    assert {r["store_id"] for r in wanted} <= set(node.source_ids)
+    index = node.source_ids.index(wanted[0]["store_id"])
+    reply = json.loads(engine.handle_tool_call("lcm_expand", {"node_id": node.node_id, "source_offset": index, "source_limit": 1}))
+    assert "START-call-huge-0" in json.dumps(reply)
