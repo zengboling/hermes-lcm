@@ -7,6 +7,7 @@ import sqlite3
 
 import pytest
 
+from hermes_lcm import tokens
 from tests import test_inplace_compaction_save
 from tests.test_inplace_compaction_save import (
     _close_without_rewriting, _host_attempt, _messages,
@@ -42,7 +43,7 @@ def test_native_save_verifies_intended_protected_archive(opened_chat, monkeypatc
         generation = _host_attempt(engine, monkeypatch)
         # A redaction-only replay diff below the threshold is cleanup-only (#641);
         # put the live prompt over the threshold so this save path still summarizes.
-        engine.threshold_tokens = 1
+        engine.threshold_tokens = tokens.count_messages_tokens(history[:-1])
         assert engine.should_compress_preflight(history[:-1])
         active = _run_compaction(engine, history[:-1], generation)
         active.append(history[-1])

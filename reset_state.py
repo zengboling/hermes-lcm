@@ -44,6 +44,7 @@ class ResetStateMixin:
         """Reset process-local compaction markers for a fresh/unproven session."""
         self._last_compacted_store_id = 0
         self._ingest_cursor = 0
+        self._main_cursor_anchor = None
         self._ingest_cursor_needs_reconcile = False
         self._clear_session_end_evidence()
         self._last_ingest_reconciliation = {"action": "none", "reason": "not run"}

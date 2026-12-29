@@ -233,6 +233,8 @@ class CompactionMixin:
             if self.threshold_tokens > 0 and replay_rough >= self.threshold_tokens:
                 if self._should_run_deferred_maintenance(replay_messages, observed_tokens=replay_rough):
                     return self._mark_preflight_compression_requested()
+                if self._main_tight_pass_would_help(replay_messages, replay_rough):
+                    return self._mark_preflight_compression_requested()
                 self._last_compression_status = "noop"
                 self._last_compression_noop_reason = reason
                 logger.info("LCM preflight compression no-op: %s", reason)
@@ -260,6 +262,8 @@ class CompactionMixin:
             if self._has_ignored_backlog_outside_fresh_tail(messages):
                 return self._mark_preflight_compression_requested()
             if self._should_run_deferred_maintenance(messages, observed_tokens=rough):
+                return self._mark_preflight_compression_requested()
+            if self._main_tight_pass_would_help(messages, rough):
                 return self._mark_preflight_compression_requested()
             self._last_compression_status = "noop"
             self._last_compression_noop_reason = reason
@@ -436,7 +440,7 @@ class CompactionMixin:
         self._begin_compaction_config()
         try:
             self._compress_boundary_marker = None
-            run = self._compress_delegate_child if self._owns_delegate_child() else self._compress_impl
+            run = self._compress_delegate_child if self._owns_delegate_child() else self._compress_main
             result = run(
                 messages,
                 current_tokens=current_tokens,
@@ -620,6 +624,7 @@ class CompactionMixin:
         )
         threshold_full_sweep_active = bool(
             self._config.threshold_full_sweep_enabled
+            and not self._main_tight_tail_count
             and not force_overflow
             and self.threshold_tokens > 0
             and estimated_active_tokens >= self.threshold_tokens
@@ -825,18 +830,18 @@ class CompactionMixin:
                 )
             elif self._config.dynamic_leaf_chunk_enabled:
                 working_leaf_chunk_tokens = self._working_leaf_chunk_tokens(raw_tokens_outside_tail)
-                if raw_tokens_outside_tail < working_leaf_chunk_tokens and not force_overflow and not self._child_tight_pass:
+                if raw_tokens_outside_tail < working_leaf_chunk_tokens and not force_overflow and not self._child_tight_pass and not self._main_tight_tail_count:
                     if not (deferred_maintenance_active and critical_budget_pressure):
                         noop_reason = (
                             "raw backlog outside fresh tail is below leaf chunk threshold"
                         )
                         break
-                if force_overflow:
+                if force_overflow or self._main_tight_tail_count:
                     to_compact = candidate_raw
                 else:
                     to_compact = self._select_oldest_leaf_chunk(candidate_raw, working_leaf_chunk_tokens)
             else:
-                if raw_tokens_outside_tail < self._config.leaf_chunk_tokens and not force_overflow and not self._child_tight_pass:
+                if raw_tokens_outside_tail < self._config.leaf_chunk_tokens and not force_overflow and not self._child_tight_pass and not self._main_tight_tail_count:
                     if not (deferred_maintenance_active and critical_budget_pressure):
                         noop_reason = (
                             "raw backlog outside fresh tail is below leaf chunk threshold"

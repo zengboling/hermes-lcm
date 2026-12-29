@@ -1805,14 +1805,14 @@ class TestEngineABC:
         instance = LCMEngine(config=config)
         instance._session_id = "test-session"
         instance.context_length = 1000
-        instance.threshold_tokens = 100
+        instance.threshold_tokens = 1000
         messages = [
             {"role": "system", "content": "system"},
             {"role": "user", "content": "tiny old backlog"},
             {"role": "assistant", "content": "tiny old answer"},
-            {"role": "user", "content": "fresh " + "x" * 500},
-            {"role": "assistant", "content": "fresh " + "y" * 500},
-            {"role": "user", "content": "fresh " + "z" * 500},
+            {"role": "user", "content": "fresh"},
+            {"role": "assistant", "content": "fresh"},
+            {"role": "user", "content": "newest " + "z z " * 1000},
         ]
         try:
             assert count_messages_tokens(messages) >= instance.threshold_tokens
@@ -1832,14 +1832,14 @@ class TestEngineABC:
         instance = LCMEngine(config=config)
         instance._session_id = "test-session"
         instance.context_length = 1000
-        instance.threshold_tokens = 100
+        instance.threshold_tokens = 1000
         noop_messages = [
             {"role": "system", "content": "system"},
             {"role": "user", "content": "tiny old backlog"},
             {"role": "assistant", "content": "tiny old answer"},
-            {"role": "user", "content": "fresh " + "x" * 500},
-            {"role": "assistant", "content": "fresh " + "y" * 500},
-            {"role": "user", "content": "fresh " + "z" * 500},
+            {"role": "user", "content": "fresh"},
+            {"role": "assistant", "content": "fresh"},
+            {"role": "user", "content": "newest " + "z z " * 1000},
         ]
         # Use repeated word-like segments rather than a single-character run:
         # both cl100k_base and the char fallback must keep this backlog eligible.
@@ -1860,6 +1860,7 @@ class TestEngineABC:
             assert instance.last_compression_was_noop is True
             assert instance.last_compression_noop_reason
 
+            instance.threshold_tokens = 100
             assert instance.should_compress_preflight(eligible_messages) is True
             assert instance.last_compression_status == "pending"
             assert instance.last_compression_was_noop is False

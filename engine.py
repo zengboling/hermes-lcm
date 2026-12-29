@@ -136,6 +136,7 @@ from .bypass import BypassMixin
 from .child_pending import ChildPendingMixin
 from .child_session import CHILD_CONTINUE_NUDGE, DelegateChildMixin
 from .lifecycle_state import LifecycleState, LifecycleStateStore
+from .main_tight import MAIN_SUMMARY_HEADER, MainTightMixin
 from .message_content import (
     normalize_content_value,
     stored_text_content_for_pattern_matching,
@@ -620,7 +621,7 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
-class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
+class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPendingMixin, CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
     Automatic LCM compaction is routine background maintenance. Hosts that
@@ -879,6 +880,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, Compac
         self._owned_delegate_session_id = ""
         self._child_cursor_anchor: tuple | None = None
         self._child_tight_pass = False
+        self._main_tight_tail_count = 0  # set only while the main tight pass runs
+        self._main_cursor_anchor: tuple | None = None
         self._host_requested_tools = False
         self._auxiliary_session_ids: set[str] = set()
         self._auxiliary_lineage_session_ids: set[str] = set()
@@ -2364,6 +2367,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, Compac
         return messages[leading_anchor_count:fresh_tail_start]
 
     def _fresh_tail_boundary(self, messages: List[Dict[str, Any]]) -> FreshTailBoundary:
+        if self._main_tight_tail_count:
+            return resolve_fresh_tail_boundary(messages, fresh_tail_count=self._main_tight_tail_count)
         return resolve_fresh_tail_boundary(
             messages,
             fresh_tail_count=self._config.fresh_tail_count,
@@ -4894,7 +4899,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, Compac
         """Return true for active-context scaffolding that should not be re-ingested."""
         role = str(msg.get("role") or "")
         content = normalize_content_value(msg.get("content")) or ""
-        if role == "user" and content == CHILD_CONTINUE_NUDGE:
+        if role == "user" and content in (CHILD_CONTINUE_NUDGE, MAIN_SUMMARY_HEADER):
             return True
         if role == "system":
             return (
@@ -5512,6 +5517,11 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, Compac
             logger.debug("Ingest skipped: no session_id")
             return self._redact_active_replay_messages(messages)
 
+        if self._main_tight_tail_count:
+            # The normal pass has just stored and cleaned these rows. A second
+            # scan would overwrite the replay bookkeeping of the host's list.
+            return messages
+
         if self._session_ignored or self._session_stateless:
             logger.debug(
                 "Ingest skipped for %s session %s",
@@ -5523,6 +5533,7 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, Compac
         if self._owns_delegate_child() and not self._child_ingest_active:
             return self._ingest_delegate_child(messages, _on_close_accounted)
         self._realign_child_cursor(messages)
+        self._realign_tight_cursor(messages)
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else cursor
@@ -7037,6 +7048,8 @@ class LCMEngine(ConfigReloadMixin, DelegateChildMixin, ChildPendingMixin, Compac
         reverse scan reaches one, older user turns are stale relative to that
         synthetic continuity marker and must not be promoted as current intent.
         """
+        if self._main_tight_tail_count:
+            return None  # the tight pass puts the user row itself back
         selected_tail_messages = [msg for msg in selected_tail if isinstance(msg, dict)]
         for message in reversed(messages):
             if not isinstance(message, dict):
