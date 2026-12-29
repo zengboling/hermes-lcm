@@ -595,3 +595,71 @@ def test_the_node_lists_the_original_of_a_shortened_result(make, new_engine) -> 
     index = node.source_ids.index(wanted[0]["store_id"])
     reply = json.loads(engine.handle_tool_call("lcm_expand", {"node_id": node.node_id, "source_offset": index, "source_limit": 1}))
     assert "START-call-huge-0" in json.dumps(reply)
+
+
+# -- requests the user has made and nobody has answered ---------------------
+
+
+def merge_users(messages: list[dict]) -> list[dict]:
+    """What the host does before a call: adjacent user rows become one."""
+    merged: list[dict] = []
+    for row in messages:
+        if merged and row["role"] == merged[-1]["role"] == "user" and merged[-1].get("message_uid") and row.get("message_uid"):
+            merged[-1] = {
+                **merged[-1],
+                "content": merged[-1]["content"] + "\n\n" + row["content"],
+                "_absorbed_message_uids": [*merged[-1].get("_absorbed_message_uids", []), row["message_uid"]],
+            }
+        else:
+            merged.append(dict(row))
+    return merged
+
+
+def stopped_turn(note: bool) -> list[dict]:
+    notes = [{"role": "assistant", "content": "Operation interrupted: waiting for model response (3s)."}]
+    return [user("Fix disk sdb, keep sda.", "u1"), *group("a", 10_000), *group("huge", 80_000), *(notes if note else []), user("continue", "u2")]
+
+
+@pytest.mark.parametrize("note", [False, True])
+def test_the_request_of_a_stopped_turn_stays_verbatim(engine, note) -> None:
+    messages = stopped_turn(note)
+    live = tighten(engine, messages)
+    assert pressure(live) < THRESHOLD
+    assert [m["content"] for m in live if m["role"] == "user"][1:] == ["Fix disk sdb, keep sda.", "continue"]
+    assert live[-1] == messages[-1]
+
+
+@pytest.mark.parametrize("merge_at", [0, 1])
+@pytest.mark.parametrize("new_engine", [False, True])
+def test_kept_requests_are_stored_once_after_the_host_merged_them(make, new_engine, merge_at) -> None:
+    messages = stopped_turn(False)
+    engine = make()
+    live = tighten(engine, messages)
+    if new_engine:
+        engine, live = reopen(make, live)
+    steps = [group("s0", 10), group("s1", 10), [{"role": "assistant", "content": "Done."}]]
+    for n, step in enumerate(steps):
+        if n == merge_at:
+            engine.ingest(live)
+            live = merge_users(live)
+        live += step
+        engine.ingest(live)
+    assert counts(engine)["tools"] == ["call-a-0", "call-huge-0", "call-s0-0", "call-s1-0"]
+    assert counts(engine)["users"] == ["Fix disk sdb, keep sda.", "continue"]
+    assert counts(engine)["total"] == len(messages) + 5
+
+
+def test_newer_requests_win_when_not_all_fit(engine) -> None:
+    messages = [user(body("one", 40_000), "u1"), user(body("two", 5_000), "u2"), user("three", "u3"), *group("huge", 60_000), user("continue", "u4")]
+    live = tighten(engine, messages)
+    assert pressure(live) < THRESHOLD
+    assert [m["message_uid"] for m in live if m.get("message_uid")] == ["u2", "u3", "u4"]
+    first = next(r for r in stored(engine) if "START-one" in r["content"])
+    [node] = engine._dag.get_session_nodes(SID)
+    assert first["store_id"] in node.source_ids
+
+
+def test_an_answered_request_is_not_put_back(engine) -> None:
+    messages = [user("Old task.", "u1"), *group("huge", 88_000), {"role": "assistant", "content": "Done."}, user("continue", "u2")]
+    live = tighten(engine, messages)
+    assert [m["message_uid"] for m in live if m.get("message_uid")] == ["u2"]

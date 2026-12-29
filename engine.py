@@ -5884,6 +5884,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         if not messages_to_store_with_index:
             self._ingest_cursor = n
             self._anchor_child_cursor(messages)
+            self._move_tight_anchor(messages)
             self._compression_boundary_ingest_pending = False
             self._compression_boundary_active_placeholder_digest_budget = {}
             self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -5900,6 +5901,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             if not messages_to_store_with_index:
                 self._ingest_cursor = n
                 self._anchor_child_cursor(messages)
+                self._move_tight_anchor(messages)
                 self._compression_boundary_ingest_pending = False
                 self._compression_boundary_active_placeholder_digest_budget = {}
                 self._compression_boundary_active_placeholder_digest_ordinals = {}
@@ -5969,6 +5971,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         # (maintainer #388 P1).
         self._ingest_cursor = n
         self._anchor_child_cursor(messages)
+        self._move_tight_anchor(messages)
         self._compression_boundary_ingest_pending = False
         self._compression_boundary_active_placeholder_digest_budget = {}
         self._compression_boundary_active_placeholder_digest_ordinals = {}

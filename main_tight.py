@@ -79,11 +79,19 @@ def _request_tokens(messages: List[Dict[str, Any]]) -> int:
     return count_messages_tokens(rows) + (images * _image_tokens() if images else 0)
 
 
+# What the host writes in place of a reply when a turn was stopped.
+_STOPPED_TURN_STARTS = ("Operation interrupted", "[response interrupted]")
+_STOPPED_TURN_END = "[This response was interrupted by a user correction.]"
+
+
 def _is_delivered_reply(message: Dict[str, Any]) -> bool:
+    text = (normalize_content_value(message.get("content")) or "").strip()
     return (
         message.get("role") == "assistant"
         and not message.get("tool_calls")
-        and bool((normalize_content_value(message.get("content")) or "").strip())
+        and bool(text)
+        and not text.startswith(_STOPPED_TURN_STARTS)
+        and not text.endswith(_STOPPED_TURN_END)
     )
 
 
@@ -120,16 +128,44 @@ class MainTightMixin:
             return None
         return message
 
-    def _tight_pinned_rows(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """User rows of the turn that *messages* ends in (the request and its steers)."""
+    def _tight_pinned_rows(self, messages: List[Dict[str, Any]], tail_count: int) -> List[Dict[str, Any]]:
+        """Unanswered user rows in front of the tail: the request and what the user added to it.
+
+        If the tail opens with a user row ("continue" after a stopped turn),
+        rows in front of a delivered reply belong to a finished turn. They stay
+        in the summary, because they would look like open requests.
+        """
+        opens_turn = messages[-tail_count].get("role") == "user"
         pinned: List[Dict[str, Any]] = []
-        for message in reversed(messages):
-            if pinned and _is_delivered_reply(message):
+        for message in reversed(messages[:-tail_count]):
+            if (pinned or opens_turn) and _is_delivered_reply(message):
                 break
             row = self._tight_user_row(message)
             if row is not None:
                 pinned.insert(0, row)
         return pinned
+
+    def _tight_rows_that_fit(
+        self, messages: List[Dict[str, Any]], tail_count: int, room: int
+    ) -> List[Dict[str, Any]]:
+        """The pinned rows to keep verbatim, newest first until *room* tokens are used.
+
+        The rest is in the summary and in the store. The newest user row of the
+        session is kept in any case; it may already be in the tail.
+        """
+        needed = not any(self._tight_user_row(row) is not None for row in messages[-tail_count:])
+        kept: List[Dict[str, Any]] = []
+        for row in reversed(self._tight_pinned_rows(messages, tail_count)):
+            room -= _request_tokens([row])
+            if room < 0 and not needed:
+                break
+            needed = False
+            kept.insert(0, row)
+        return kept
+
+    def _tight_room(self, used: int) -> int:
+        """Tokens left below the threshold, less the share the next pass must be able to free."""
+        return self.threshold_tokens - self.threshold_tokens // _TIGHT_PASS_MIN_SHARE - used
 
     def _tight_tail_counts(self, messages: List[Dict[str, Any]]) -> List[int]:
         """Tail lengths to try: from the newest tool group on, then the newest row only.
@@ -160,13 +196,14 @@ class MainTightMixin:
                 for message in messages[self._leading_anchor_count(messages):-count]
                 if not self._is_replayed_context_scaffold_message(message)
             ]
-            freed = _request_tokens(outside) - _request_tokens(
-                self._tight_pinned_rows(messages[:-count])
+            size = _request_tokens(outside)
+            summary = min(12000, max(2000, size // 5))  # the leaf summary's own budget
+            freed = size - _request_tokens(
+                self._tight_rows_that_fit(messages, count, self._tight_room(after - size + summary))
             )
             if freed * _TIGHT_PASS_MIN_SHARE < self.threshold_tokens:
                 continue
             chosen = count
-            summary = min(12000, max(2000, freed // 5))  # the leaf summary's own budget
             if after - freed + summary < self.threshold_tokens:
                 break
         return chosen
@@ -210,19 +247,31 @@ class MainTightMixin:
 
     def _anchor_tight_cursor(self, messages: List[Dict[str, Any]]) -> None:
         self._ingest_cursor = len(messages)
-        self._main_cursor_anchor = self._child_row_key(messages[-1]) if messages else None
+        self._main_cursor_anchor = self._tight_anchor(messages)
+
+    def _tight_anchor(self, messages: List[Dict[str, Any]]) -> Optional[tuple]:
+        return (self._child_row_key(messages[-1]), frozenset(_row_uids(messages[-1]))) if messages else None
+
+    def _move_tight_anchor(self, messages: List[Dict[str, Any]]) -> None:
+        """Keep the anchor on the last stored row while the list is a tightened one."""
+        if self._main_cursor_anchor is not None:
+            self._main_cursor_anchor = self._tight_anchor(messages)
 
     def _realign_tight_cursor(self, messages: List[Dict[str, Any]]) -> None:
-        """Re-find the last stored row once, after the host edited a tightened list.
+        """Re-find the last stored row after the host edited a tightened list.
 
-        It may merge two user rows or put a reply back. A cursor kept as a
-        length would then skip a new row or store an old one again.
+        It may merge two user rows or put a reply back, also after the first
+        ingest. A cursor kept as a length would then skip a new row or store an
+        old one again.
         """
-        anchor, self._main_cursor_anchor = self._main_cursor_anchor, None
+        anchor = self._main_cursor_anchor
         if anchor is None or self._owns_delegate_child() or self._ingest_cursor_needs_reconcile:
             return
+        key, uids = anchor
         expected = self._ingest_cursor - 1
-        found = [i for i, message in enumerate(messages) if self._child_row_key(message) == anchor]
+        found = [i for i, message in enumerate(messages) if self._child_row_key(message) == key]
+        if not found and uids:  # merged into the user row before it
+            found = [i for i, message in enumerate(messages) if uids <= _row_uids(message)]
         if found:
             self._ingest_cursor = min(found, key=lambda i: abs(i - expected)) + 1
 
@@ -354,6 +403,8 @@ class MainTightMixin:
         self, rows: List[tuple[int, Dict[str, Any]]], *, original_by_index: List[Dict[str, Any]]
     ) -> List[tuple[int, Dict[str, Any]]]:
         """Rows of a tightened list that the store lacks, for an engine that did not build the list."""
+        # From here on this engine follows the host's edits like the one that built the list.
+        self._main_cursor_anchor = self._tight_anchor(original_by_index)
         lead = self._leading_anchor_count(original_by_index)
         rows = [
             (index, row) for index, row in rows
@@ -497,12 +548,6 @@ class MainTightMixin:
         focus_topic: Optional[str],
         force: bool,
     ) -> List[Dict[str, Any]]:
-        # From the input: the normal pass may have dropped a user row that the
-        # host had merged into the summary. Its tail is a suffix of the input.
-        pinned = self._tight_pinned_rows(messages[:-tail_count])
-        if result[-tail_count].get("role") == "user":
-            # The turn starts in the tail; an older turn's request would look current.
-            pinned = []
         normal_compacted = self._last_compression_status == "compacted"
         suppressed = self._last_condensation_suppressed_reason
         self._ingest_cursor = len(result)
@@ -519,6 +564,10 @@ class MainTightMixin:
                 self._last_condensation_suppressed_reason = suppressed
         if self._last_compression_status != "compacted":
             return result
+        # From the input: the normal pass may have dropped a user row that the
+        # host had merged into the summary. Its tail is a suffix of the input.
+        room = self._tight_room(after - _request_tokens(result) + _request_tokens(compacted))
+        pinned = self._tight_rows_that_fit(messages, tail_count, room)
         return self._tight_layout(compacted, pinned, tail_count)
 
     def _excerpt_oversized_group(
