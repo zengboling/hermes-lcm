@@ -13,6 +13,8 @@ bring below the threshold gets exactly the same result as before.
 from __future__ import annotations
 
 import logging
+import re
+from collections import Counter
 from typing import Any, Dict, List, Optional
 
 from .child_session import _is_host_summary_row, _row_uids
@@ -33,7 +35,15 @@ MAIN_SUMMARY_HEADER = (
     "It is a record of past work, not a new request.]"
 )
 
+# Opens the summary row itself when no user row follows it: the row then keeps
+# the user role, and the list must still be recognizable as a tightened one.
+_USER_SUMMARY_MARK = "[LCM: this message summarizes the earlier part of this conversation.]\n\n"
+
 _SUMMARY_END = "[Expand for details:"
+
+# Ends a result that this pass shortened.
+_FULL_RESULT_NOTE = "[LCM has the full result: lcm_expand(store_id={})]"
+_FULL_RESULT_RE = re.compile(re.escape(_FULL_RESULT_NOTE).replace(r"\{\}", r"(\d+)") + r"\Z")
 
 
 _IMAGE_PARTS = {"image", "image_url", "input_image"}
@@ -80,6 +90,12 @@ def _is_delivered_reply(message: Dict[str, Any]) -> bool:
 class MainTightMixin:
     def _is_main_summary_header(self, message: Dict[str, Any]) -> bool:
         return message.get("role") == "user" and message.get("content") == MAIN_SUMMARY_HEADER
+
+    def _opens_tightened_context(self, message: Dict[str, Any]) -> bool:
+        content = message.get("content")
+        return self._is_main_summary_header(message) or (
+            message.get("role") == "user" and isinstance(content, str) and content.startswith(_USER_SUMMARY_MARK)
+        )
 
     # -- what to keep ------------------------------------------------------
 
@@ -185,6 +201,9 @@ class MainTightMixin:
         ):
             body[0] = {**body[0], "role": "assistant"}
             body.insert(0, {"role": "user", "content": MAIN_SUMMARY_HEADER})
+        elif body and self._is_replayed_context_scaffold_message(body[0]) and isinstance(body[0].get("content"), str):
+            if body[0].get("role") == "user" and not body[0]["content"].startswith(_USER_SUMMARY_MARK):
+                body[0] = {**body[0], "content": _USER_SUMMARY_MARK + body[0]["content"]}
         return [*compacted[:lead], *body]
 
     # -- ingest cursor -----------------------------------------------------
@@ -207,6 +226,178 @@ class MainTightMixin:
         if found:
             self._ingest_cursor = min(found, key=lambda i: abs(i - expected)) + 1
 
+    # -- a new engine on a tightened list ----------------------------------
+
+    def _is_tightened_context(self, messages: List[Dict[str, Any]]) -> bool:
+        """Whether the tight pass built this list.
+
+        The evidence is in the list itself, which the host keeps in its own
+        store: the header row, or a shortened result that names its stored
+        original (a list can be shortened without any summary).
+        """
+        if self._owns_delegate_child():
+            return False
+        lead = self._leading_anchor_count(messages)
+        if len(messages) > lead and self._opens_tightened_context(messages[lead]):
+            return True
+        return any(self._is_shortened_result(message) for message in messages)
+
+    def _is_shortened_result(self, message: Dict[str, Any]) -> bool:
+        content = message.get("content")
+        if message.get("role") != "tool" or not isinstance(content, str):
+            return False
+        note = _FULL_RESULT_RE.search(content)
+        if note is None:
+            return False
+        try:
+            row = self._store.get_batch([int(note.group(1))]).get(int(note.group(1)))
+        except Exception:
+            logger.warning("LCM could not look up a shortened result", exc_info=True)
+            return False
+        return (
+            row is not None
+            and row["tool_call_id"] == message.get("tool_call_id")
+            and (
+                row["session_id"] == self._session_id
+                or bool(row["conversation_id"]) and row["conversation_id"] == self._conversation_id
+            )
+        )
+
+    def _tight_row_key(self, row: Dict[str, Any]) -> tuple:
+        """Identity of a live or stored row. Results go by call id: a kept one may be an excerpt."""
+        role, result_id, calls, text = self._child_row_key(row)
+        return role, result_id, calls, self._replay_dedupe_text(row.get("content")) if text else ""
+
+    def _tight_row_parts(
+        self, row: Dict[str, Any], original: Dict[str, Any], known: Counter
+    ) -> List[tuple[tuple, str]]:
+        """(key, text) of a row; several if the host merged user rows into it."""
+        key = self._tight_row_key(row)
+        if key not in known and self._tight_row_key(original) in known:
+            key = self._tight_row_key(original)
+        content = row.get("content")
+        if key in known or row.get("role") != "user" or not isinstance(content, str) or len(_row_uids(original)) < 2:
+            return [(key, "")]
+        parts: List[tuple[tuple, str]] = []
+        fresh: List[str] = []
+
+        def flush() -> None:
+            if fresh:
+                text = "\n\n".join(fresh)
+                parts.append((self._tight_row_key({"role": "user", "content": text}), text))
+                fresh.clear()
+
+        pieces = content.split("\n\n")
+        spans = sorted({key[3].count("\n\n") + 1 for key in known if key[0] == "user" and key[3]}, reverse=True)
+        start = 0
+        while start < len(pieces):
+            for span in spans:
+                text = "\n\n".join(pieces[start:start + span])
+                part = self._tight_row_key({"role": "user", "content": text})
+                if part in known:
+                    flush()
+                    parts.append((part, text))
+                    start += span
+                    break
+            else:
+                fresh.append(pieces[start])
+                start += 1
+        flush()
+        return parts
+
+    @staticmethod
+    def _tight_replay_run(live: List[tuple], stored: List[tuple]) -> tuple[int, int, int]:
+        """(live end, stored end, length) of the run where *live* repeats the end of *stored*.
+
+        The kept tail is stored without gaps, and rows the store lacks can only
+        follow it. Position therefore decides, not text: a short message that
+        was summarized long ago and is now sent again is not in the run. Of two
+        equally long runs the first one wins, so a doubtful row is stored.
+        """
+
+        def length(live_end: int, stored_end: int) -> int:
+            size = 0
+            while size < min(live_end, stored_end) and live[live_end - 1 - size] == stored[stored_end - 1 - size]:
+                size += 1
+            return size
+
+        best = (0, 0, 0)
+        for live_end in range(1, len(live) + 1):
+            size = length(live_end, len(stored))
+            if size > best[2]:
+                best = (live_end, len(stored), size)
+        if best[2]:
+            return best
+        # The host dropped the last stored rows (undo, retry).
+        places: Dict[tuple, List[int]] = {}
+        for index, key in enumerate(stored):
+            places.setdefault(key, []).append(index + 1)
+        for live_end in range(1, len(live) + 1):
+            for stored_end in places.get(live[live_end - 1], ()):
+                size = length(live_end, stored_end)
+                has_call = any(key[1] or key[2] for key in live[live_end - size:live_end])
+                if (size > 1 or has_call) and size >= best[2]:
+                    if size > best[2] or live_end == best[0]:
+                        best = (live_end, stored_end, size)
+        return best
+
+    def _drop_stored_tight_rows(
+        self, rows: List[tuple[int, Dict[str, Any]]], *, original_by_index: List[Dict[str, Any]]
+    ) -> List[tuple[int, Dict[str, Any]]]:
+        """Rows of a tightened list that the store lacks, for an engine that did not build the list."""
+        lead = self._leading_anchor_count(original_by_index)
+        rows = [
+            (index, row) for index, row in rows
+            if not (index < lead + 2 and self._is_replayed_context_scaffold_message(row))
+        ]
+        stored: List[tuple] = []
+        after = 0
+        try:
+            while page := self._store.get_lineage_messages_after(
+                self._session_id, self._conversation_id, after_store_id=after
+            ):
+                stored.extend(self._tight_row_key(row) for row in page)
+                after = page[-1]["store_id"]
+        except Exception as exc:  # a row stored twice is better than a lost one
+            logger.warning("LCM tight replay check skipped (store read failed): %s", exc)
+            return rows
+        known = Counter(stored)
+        parts = [
+            (position, key, text)
+            for position, (index, row) in enumerate(rows)
+            for key, text in self._tight_row_parts(row, original_by_index[index], known)
+        ]
+        live_end, stored_end, size = self._tight_replay_run([key for _, key, _ in parts], stored)
+        earlier = Counter(stored[:stored_end - size])
+        fresh: Dict[int, List[str]] = {}
+        total = Counter(position for position, _, _ in parts)
+        for number, (position, key, text) in enumerate(parts):
+            if number < live_end - size and earlier[key] > 0:
+                earlier[key] -= 1  # a kept user row from before the tail
+            elif not live_end - size <= number < live_end:
+                fresh.setdefault(position, []).append(text)
+        kept = []
+        for position, texts in fresh.items():
+            index, row = rows[position]
+            if len(texts) < total[position]:
+                row = {**row, "content": "\n\n".join(texts)}  # only the new part of a merged row
+            kept.append((index, row))
+        self._last_ingest_reconciliation = {
+            "action": "matched tightened context",
+            "reason": "replayed tightened context" if size else "tightened context without stored tail",
+            "cursor": 0,
+            "incoming": len(original_by_index),
+            "session_count": len(stored),
+            "stored_tail_count": size,
+            "replay_dedupe_skipped": len(rows) - len(kept),
+            "replay_dedupe_kept": len(kept),
+        }
+        logger.info(
+            "LCM tight replay: session=%s skipped %d already-stored rows, kept %d new",
+            self._session_id, len(rows) - len(kept), len(kept),
+        )
+        return kept
+
     # -- compaction --------------------------------------------------------
 
     def _compress_main(
@@ -223,7 +414,7 @@ class MainTightMixin:
         )
         if not messages or not self._session_id or self._bypasses_lcm_context_management():
             return result
-        tightened_before = any(self._is_main_summary_header(row) for row in messages)
+        tightened_before = any(self._opens_tightened_context(row) for row in messages)
         if tightened_before and result != messages:
             # The normal pass rebuilds the summary row in its own layout.
             result = self._tight_layout(result, [], 0)
@@ -344,7 +535,7 @@ class MainTightMixin:
                 continue  # never shorten a row whose original is not in the store
             rows[index] = {
                 **row,
-                "content": f"{row['content']}\n[LCM has the full result: lcm_expand(store_id={store_id})]",
+                "content": f"{row['content']}\n{_FULL_RESULT_NOTE.format(store_id)}",
             }
         if rows != messages and self._last_compression_status != "compacted":
             self._last_compression_status = "sanitized"

@@ -69,13 +69,13 @@ def summaries(monkeypatch) -> list[str]:
 def make(tmp_path, summaries):
     made: list[LCMEngine] = []
 
-    def build(name: str = "a", **config) -> LCMEngine:
+    def build(name: str = "a", sid: str = SID, **config) -> LCMEngine:
         settings = {"fresh_tail_count": 32, "leaf_chunk_tokens": 20_000, "context_threshold": 0.85, **config}
         engine = LCMEngine(
             config=LCMConfig(database_path=str(tmp_path / f"{name}.db"), **settings),
             hermes_home=str(tmp_path / name),
         )
-        engine.on_session_start(SID, platform="slack", context_length=WINDOW)
+        engine.on_session_start(sid, platform="slack", context_length=WINDOW)
         made.append(engine)
         return engine
 
@@ -434,3 +434,147 @@ def test_image_bytes_do_not_shorten_more_results_than_needed(engine) -> None:
     result = engine.compress(messages, current_tokens=size)
     assert result[-3]["content"] != big["content"] and "lcm_expand(store_id=" in result[-3]["content"]
     assert result[-2:] == [small, image]
+
+
+# -- a new engine on a tightened session ------------------------------------
+
+
+def reopen(make, live: list[dict]) -> tuple[LCMEngine, list[dict]]:
+    """A gateway restart or agent-cache eviction: new engine, history read back as JSON."""
+    return make(), json.loads(json.dumps(live))
+
+
+def counts(engine: LCMEngine) -> dict:
+    rows = stored(engine)
+    return {
+        "tools": [r["tool_call_id"] for r in rows if r["role"] == "tool"],
+        "users": [r["content"] for r in rows if r["role"] == "user"],
+        "total": len(rows),
+    }
+
+
+def tighten(engine: LCMEngine, messages: list[dict]) -> list[dict]:
+    live = engine.compress(messages, current_tokens=pressure(messages))
+    assert pressure(live) < pressure(messages)
+    engine.on_session_start(SID, platform="slack", boundary_reason="compression", old_session_id=SID, context_length=WINDOW)
+    return live
+
+
+def test_new_engine_does_not_store_the_kept_rows_again(make) -> None:
+    messages = big_session()
+    live = tighten(make(), messages)
+    engine, live = reopen(make, live)
+    live += [{"role": "assistant", "content": "Done."}, user("Next.", "u2")]
+    engine.ingest(live)
+    assert counts(engine)["total"] == len(messages) + 2
+    assert counts(engine)["users"] == ["Find the broken disk.", "Next."]
+
+
+def test_many_new_engines_store_every_row_once(make) -> None:
+    live, sent = [], 0
+    for turn in range(8):
+        engine, live = reopen(make, live)
+        new = [user(f"Task {turn}.", f"u{turn}"), *group(f"t{turn}", 42_000)]
+        live += new
+        if engine.should_compress(pressure(live)):
+            live = tighten(engine, live)
+        else:
+            engine.ingest(live)
+        live.append({"role": "assistant", "content": f"Answer {turn}."})
+        engine.ingest(live)
+        sent += len(new) + 1
+    assert counts(engine)["total"] == sent
+    assert counts(engine)["tools"] == [f"call-t{turn}-0" for turn in range(8)]
+
+
+@pytest.mark.parametrize("text", ["continue", "Find the broken disk."])
+def test_a_message_the_user_sends_again_is_stored_again(make, text) -> None:
+    messages = [user("continue", "u0"), {"role": "assistant", "content": "Ok."}, *big_session()]
+    live = tighten(make(), messages)
+    for n in range(3):
+        engine, live = reopen(make, live)
+        live += [{"role": "assistant", "content": "Ok."}, user(text, f"again{n}")]
+        engine.ingest(live)
+    assert counts(engine)["total"] == len(messages) + 6
+    assert counts(engine)["users"].count(text) == 4
+
+
+def test_new_engine_knows_parallel_results_and_images(make) -> None:
+    parts = [{"type": "text", "text": "See picture."}, {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "QUJD" * 3_000}}]
+    newest = group("new", 2_000, 3_000, 1_000)
+    newest[-1]["content"] = [{"type": "text", "text": "shot"}, parts[1]]
+    messages = [{"role": "user", "content": parts, "message_uid": "u1"}, *group("a", 45_000), *group("b", 45_000), *newest]
+    live = tighten(make(), messages)
+    engine, live = reopen(make, live)
+    live += [{"role": "assistant", "content": "Done."}]
+    engine.ingest(live)
+    assert counts(engine)["total"] == len(messages) + 1
+    assert counts(engine)["tools"] == ["call-a-0", "call-b-0", "call-new-0", "call-new-1", "call-new-2"]
+
+
+def test_new_engine_knows_a_shortened_result(make) -> None:
+    messages = [user("Go.", "u1"), *group("huge", 120_000)]  # shortened, nothing to summarize
+    live = tighten(make(), messages)
+    engine, live = reopen(make, live)
+    engine.ingest([*live, {"role": "assistant", "content": "Done."}])
+    assert counts(engine)["total"] == len(messages) + 1
+    assert counts(engine)["tools"] == ["call-huge-0"]
+
+
+def test_a_failed_write_after_reopening_is_made_up_once(make, monkeypatch) -> None:
+    messages = big_session()
+    live = tighten(make(), messages)
+    engine, live = reopen(make, live)
+    live += [{"role": "assistant", "content": "Done."}, user("Next.", "u2")]
+
+    def broken(*_args, **_kwargs):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine._store, "_append_protected_batch", broken)
+        try:
+            engine.ingest(live)
+        except OSError:
+            pass
+    for _ in range(2):
+        engine.ingest(live)
+    engine, live = reopen(make, live)
+    engine.ingest(live)
+    assert counts(engine)["total"] == len(messages) + 2
+
+
+def test_only_the_new_part_of_a_merged_user_row_is_stored(make) -> None:
+    messages = [user("Go.", "u1"), *group("a", 45_000), *group("b", 45_000), {"role": "assistant", "content": "Done."}, user("Two\n\nparts.", "u2")]
+    live = tighten(make(), messages)
+    engine, live = reopen(make, live)
+    live[-1] = {**live[-1], "content": live[-1]["content"] + "\n\nMore.", "_absorbed_message_uids": ["u3"]}
+    engine.ingest(live)
+    assert counts(engine)["users"] == ["Go.", "Two\n\nparts.", "More."]
+
+
+def test_new_engine_after_a_session_id_change(make) -> None:
+    messages = big_session()
+    first = make()
+    live = first.compress(messages, current_tokens=pressure(messages))
+    first.on_session_start("next-id", platform="slack", boundary_reason="compression", old_session_id=SID, context_length=WINDOW)
+    engine = make(sid="next-id")
+    engine.ingest([*json.loads(json.dumps(live)), {"role": "assistant", "content": "Done."}])
+    assert len(stored(engine)) == len(messages)
+    assert [r["content"] for r in stored(engine, "next-id")] == ["Done."]
+
+
+def test_a_list_without_the_header_keeps_the_short_batch_rule(make) -> None:
+    rows = [user("Hi.", "u1"), {"role": "assistant", "content": "Hello."}, user("Bye.", "u2"), {"role": "assistant", "content": "Bye."}]
+    make().ingest(rows)
+    engine = make()
+    engine.ingest(rows[2:])
+    assert counts(engine)["total"] == 6
+
+
+def test_new_engine_on_a_tightened_list_without_a_user_row(make) -> None:
+    messages = big_session()[1:]
+    live = tighten(make(), messages)
+    assert [m["role"] for m in live] == ["user", "assistant", "tool"]
+    engine, live = reopen(make, live)
+    engine.ingest([*live, {"role": "assistant", "content": "Done."}])
+    assert counts(engine)["total"] == len(messages) + 1

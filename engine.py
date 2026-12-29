@@ -5578,6 +5578,9 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         # scaffold-only prefix" (cursor past leading summary scaffolding only).
         # Normal appends never consult the store-side dedupe below.
         replay_dedupe_armed = False
+        # A new engine does not know which rows of a tightened list are stored,
+        # and the list is too short for the dedupe below.
+        tight_replay = (self._ingest_cursor_needs_reconcile or cursor == 0) and self._is_tightened_context(messages)
         if self._ingest_cursor_needs_reconcile:
             reconcile_messages = [
                 original_msg
@@ -5598,10 +5601,14 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
                 for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
             ]
             restored_prefix = self._restore_closed_compaction_prefix(messages)
-            self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
-                                   if restored_prefix is None else len(restored_prefix.text))
+            tight_replay = tight_replay and restored_prefix is None
+            if tight_replay:
+                self._ingest_cursor = 0
+            else:
+                self._ingest_cursor = (self._reconcile_ingest_cursor_from_store(reconcile_messages)
+                                       if restored_prefix is None else len(restored_prefix.text))
             self._ingest_cursor_needs_reconcile = False
-            replay_dedupe_armed = restored_prefix is None and (
+            replay_dedupe_armed = restored_prefix is None and not tight_replay and (
                 # Nothing proven: the whole incoming list is about to be written.
                 (
                     self._ingest_cursor == 0
@@ -5884,8 +5891,9 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
             return self._remember_active_replay_messages(messages, active_replay_messages)
 
-        if replay_dedupe_armed:
-            messages_to_store_with_index = self._drop_already_stored_replay_rows(
+        if replay_dedupe_armed or tight_replay:
+            drop_stored = self._drop_stored_tight_rows if tight_replay else self._drop_already_stored_replay_rows
+            messages_to_store_with_index = drop_stored(
                 messages_to_store_with_index,
                 original_by_index=messages,
             )
