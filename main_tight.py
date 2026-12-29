@@ -36,6 +36,39 @@ MAIN_SUMMARY_HEADER = (
 _SUMMARY_END = "[Expand for details:"
 
 
+_IMAGE_PARTS = {"image", "image_url", "input_image"}
+_IMAGE_TOKENS = 1500  # used only when the host does not tell its own price
+
+
+def _image_tokens() -> int:
+    try:
+        from agent.compaction.context_accounting import current_image_token_cost
+
+        return max(1, int(current_image_token_cost()))
+    except Exception:
+        return _IMAGE_TOKENS
+
+
+def _request_tokens(messages: List[Dict[str, Any]]) -> int:
+    """Size of *messages* in a request: an image has a flat price.
+
+    The general counter reads the base64 text of an image, which is up to a
+    hundred times more than the host and the provider charge for it. This pass
+    compares its figures with the host's, so it has to price images alike.
+    """
+    images = 0
+    rows = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            parts = [p for p in content if not (isinstance(p, dict) and p.get("type") in _IMAGE_PARTS)]
+            if len(parts) != len(content):
+                images += len(content) - len(parts)
+                message = {**message, "content": parts}
+        rows.append(message)
+    return count_messages_tokens(rows) + (images * _image_tokens() if images else 0)
+
+
 def _is_delivered_reply(message: Dict[str, Any]) -> bool:
     return (
         message.get("role") == "assistant"
@@ -111,7 +144,7 @@ class MainTightMixin:
                 for message in messages[self._leading_anchor_count(messages):-count]
                 if not self._is_replayed_context_scaffold_message(message)
             ]
-            freed = count_messages_tokens(outside) - count_messages_tokens(
+            freed = _request_tokens(outside) - _request_tokens(
                 self._tight_pinned_rows(messages[:-count])
             )
             if freed * _TIGHT_PASS_MIN_SHARE < self.threshold_tokens:
@@ -122,14 +155,11 @@ class MainTightMixin:
                 break
         return chosen
 
-    def _main_tight_pass_would_help(self, messages: List[Dict[str, Any]], tokens: int) -> bool:
-        return (
-            not self._owns_delegate_child()
-            and not self._bypasses_lcm_context_management()
-            and self.threshold_tokens > 0
-            and tokens >= self.threshold_tokens
-            and self._tight_plan(messages, tokens) is not None
-        )
+    def _main_tight_pass_would_help(self, messages: List[Dict[str, Any]]) -> bool:
+        if self._owns_delegate_child() or self._bypasses_lcm_context_management() or self.threshold_tokens <= 0:
+            return False
+        tokens = _request_tokens(messages)
+        return tokens >= self.threshold_tokens and self._tight_plan(messages, tokens) is not None
 
     # -- layout ------------------------------------------------------------
 
@@ -203,11 +233,11 @@ class MainTightMixin:
                 self._last_compression_status = "noop"
                 self._last_compression_noop_reason = "no eligible raw backlog outside fresh tail"
 
-        before_tokens = count_messages_tokens(messages)
+        before_tokens = _request_tokens(messages)
         observed = current_tokens if current_tokens and current_tokens > 0 else before_tokens
         if self.threshold_tokens <= 0 or observed < self.threshold_tokens:
             return result
-        after = observed - before_tokens + count_messages_tokens(result)
+        after = observed - before_tokens + _request_tokens(result)
         if after < self.threshold_tokens or self._should_force_overflow_recovery(
             observed_tokens=observed, messages=messages
         ):
@@ -249,7 +279,7 @@ class MainTightMixin:
         logger.info(
             "LCM tight compaction for session %s: %d messages -> %d, tokens %d -> %d (threshold %d)",
             self._session_id, len(messages), len(tight), observed,
-            observed - before_tokens + count_messages_tokens(tight), self.threshold_tokens,
+            observed - before_tokens + _request_tokens(tight), self.threshold_tokens,
         )
         return tight
 
@@ -299,10 +329,14 @@ class MainTightMixin:
         Between the threshold and the window they stay verbatim: the request
         still fits, and the next pass can summarize them.
         """
-        if self.context_length <= 0 or count_messages_tokens(messages) + overhead < self.context_length:
+        if self.context_length <= 0 or _request_tokens(messages) + overhead < self.context_length:
             return messages
         store_ids = self._get_store_id_map_for_messages(messages)
-        shortened = self._excerpt_child_tool_results(messages, max(1, self.threshold_tokens - overhead))
+        # The excerpt step counts image bytes as text; do not let them use up its budget.
+        image_bytes = count_messages_tokens(messages) - _request_tokens(messages)
+        shortened = self._excerpt_child_tool_results(
+            messages, max(1, self.threshold_tokens - overhead + image_bytes)
+        )
         rows = list(messages)
         for index, row in enumerate(shortened):
             store_id = store_ids.get(id(messages[index]))

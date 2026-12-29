@@ -387,3 +387,50 @@ def test_ignored_rows_stay_out_of_store_and_summary(make, summaries) -> None:
     left = sum("message ignored" in str(m["content"]) for m in result)
     assert sum(engine._load_generated_ignored_placeholder_hash_counts().values()) == left
     assert not any("noise" in str(text) for text in [*summaries, *(row["content"] for row in stored(engine))])
+
+
+def image_group(tag: str, chars: int) -> list[dict]:
+    call, _ = group(tag, 10)
+    url = "data:image/png;base64," + "iVBORw0KGgoAAAANSUhEUg" * (chars // 22)
+    parts = [{"type": "text", "text": f"image {tag}"}, {"type": "image_url", "image_url": {"url": url}}]
+    return [call, {"role": "tool", "tool_call_id": f"call-{tag}-0", "content": parts}]
+
+
+def test_image_bytes_do_not_make_a_small_session_look_full(engine, summaries) -> None:
+    messages = [user("Look.", "u1"), *group("a", 8_000), *image_group("img", 400_000), *group("new", 100)]
+    assert count_messages_tokens(messages) > THRESHOLD
+    assert not engine.should_compress_preflight(messages)
+    assert engine.compress(messages, current_tokens=30_000) == messages
+    assert summaries == []
+
+
+def test_old_text_is_summarized_although_an_image_looks_larger(engine) -> None:
+    text = [*group("a", 30_000), *group("b", 30_000), *group("c", 20_000)]
+    messages = [user("Look.", "u1"), *image_group("img", 400_000), *text, *group("new", 5_000)]
+    real = count_messages_tokens([messages[0], *text, *messages[-2:]]) + OVERHEAD + 1_500
+    result = engine.compress(messages, current_tokens=real)
+    assert engine._last_compression_status == "compacted"
+    assert result[-2:] == messages[-2:]
+    assert not any(m.get("tool_call_id") in {"call-a-0", "call-b-0", "call-c-0"} for m in result)
+
+
+def test_newest_images_are_kept_when_the_request_fits(engine) -> None:
+    images = [*image_group("img", 400_000)]
+    text = [*group("a", 40_000), *group("b", 40_000)]
+    messages = [user("Look.", "u1"), *text, *images]
+    result = engine.compress(messages, current_tokens=count_messages_tokens(text) + OVERHEAD + 1_600)
+    assert result[-2:] == images
+    assert len(result) < len(messages)
+
+
+def test_image_bytes_do_not_shorten_more_results_than_needed(engine) -> None:
+    call, _ = group("mix", 10)
+    calls = [{**call["tool_calls"][0], "id": f"call-{n}"} for n in ("big", "small", "img")]
+    big = {"role": "tool", "tool_call_id": "call-big", "content": group("big", 150_000)[1]["content"]}
+    small = {"role": "tool", "tool_call_id": "call-small", "content": group("small", 5_000)[1]["content"]}
+    image = {**image_group("img", 800_000)[1], "tool_call_id": "call-img"}
+    messages = [user("Look.", "u1"), {**call, "tool_calls": calls}, big, small, image]
+    size = count_messages_tokens(messages[:4]) + OVERHEAD + 1_500
+    result = engine.compress(messages, current_tokens=size)
+    assert result[-3]["content"] != big["content"] and "lcm_expand(store_id=" in result[-3]["content"]
+    assert result[-2:] == [small, image]

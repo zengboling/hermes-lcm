@@ -233,7 +233,7 @@ class CompactionMixin:
             if self.threshold_tokens > 0 and replay_rough >= self.threshold_tokens:
                 if self._should_run_deferred_maintenance(replay_messages, observed_tokens=replay_rough):
                     return self._mark_preflight_compression_requested()
-                if self._main_tight_pass_would_help(replay_messages, replay_rough):
+                if self._main_tight_pass_would_help(replay_messages):
                     return self._mark_preflight_compression_requested()
                 self._last_compression_status = "noop"
                 self._last_compression_noop_reason = reason
@@ -263,7 +263,7 @@ class CompactionMixin:
                 return self._mark_preflight_compression_requested()
             if self._should_run_deferred_maintenance(messages, observed_tokens=rough):
                 return self._mark_preflight_compression_requested()
-            if self._main_tight_pass_would_help(messages, rough):
+            if self._main_tight_pass_would_help(messages):
                 return self._mark_preflight_compression_requested()
             self._last_compression_status = "noop"
             self._last_compression_noop_reason = reason

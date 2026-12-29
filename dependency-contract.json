@@ -47,6 +47,7 @@
         "agent.conversation_compression",
         "agent.prompt_builder.STEER_MARKER_CLOSE",
         "agent.prompt_builder.STEER_MARKER_OPEN",
+        "agent.compaction.context_accounting.current_image_token_cost",
         "agent.compaction.stubs.unread_excerpt_stub",
         "agent.message_metadata.mark_unread_excerpt"
       ]
