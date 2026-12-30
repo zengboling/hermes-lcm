@@ -743,3 +743,16 @@ def test_optional_turn_ids_reject_future_columns(tmp_path):
         assert classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_INTERIM_STAMP
     finally:
         conn.close()
+
+
+def test_optional_turn_ids_require_rowid(tmp_path):
+    path = tmp_path / "lcm.db"
+    _build_v5_db(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("DROP TABLE user_turn_ids")
+        conn.execute("CREATE TABLE user_turn_ids(store_id INTEGER NOT NULL, uid TEXT NOT NULL, "
+                     "tight INTEGER NOT NULL, PRIMARY KEY(store_id, uid)) WITHOUT ROWID")
+        assert classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_GENUINELY_NEWER
+    finally:
+        conn.close()

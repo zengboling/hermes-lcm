@@ -482,6 +482,8 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     # whitelist a family prefix or permit unknown future columns.
     if "user_turn_ids" in tables:
         try:
+            # Receipt order is insertion order, not lexical UID order.
+            conn.execute("SELECT rowid FROM user_turn_ids LIMIT 0")
             shape = [(row[1], row[2], row[3], row[5]) for row in conn.execute(
                 "PRAGMA table_xinfo(user_turn_ids)"
             )]
