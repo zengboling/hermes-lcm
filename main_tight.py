@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 from collections import Counter
 from typing import Any, Dict, List, Optional
@@ -190,6 +191,8 @@ class MainTightMixin:
 
     def _tight_plan(self, messages: List[Dict[str, Any]], after: int) -> Optional[int]:
         """Number of tail rows to keep, or None if a tighter pass frees too little."""
+        if os.environ.get("LCM_DISABLE_MAIN_TIGHT_COMPACTION", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return None
         chosen = None
         for count in self._tight_tail_counts(messages):
             outside = [
