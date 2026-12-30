@@ -660,12 +660,15 @@ def test_newer_requests_win_when_not_all_fit(engine) -> None:
 
 
 @pytest.mark.parametrize("note", ["continue", "NEW NOTE"])
-@pytest.mark.parametrize("mode", ["same", "before", "after", "batch", "lock", "partial", "repeat", "no_uid"])
-def test_growing_user_anchor(make, monkeypatch, note, mode):
+@pytest.mark.parametrize("mode", ["same", "before", "after", "batch", "lock", "partial", "repeat", "no_uid", "locked_growth"])
+@pytest.mark.parametrize("same_text", [False, True])
+def test_growing_user_anchor(make, monkeypatch, note, mode, same_text):
     import sqlite3
 
     engine = make()
     source = stopped_turn(False)
+    if same_text:
+        source[0]["content"] = "continue"
     live = tighten(engine, source)
     if mode == "before":
         engine, live = reopen(make, live)
@@ -674,6 +677,7 @@ def test_growing_user_anchor(make, monkeypatch, note, mode):
         for row in live:
             row.pop("message_uid", None)
     expected = [source[0]["content"], "continue"]
+    assert len(stored(engine)) == 6
     for i in range(3 if mode == "repeat" else 1):
         live.append(user(note, f"u{i + 3}"))
         expected.append(note)
@@ -682,6 +686,20 @@ def test_growing_user_anchor(make, monkeypatch, note, mode):
             live[-3:] = [{"role": "user", "content": prefix + "\n\n" + note, "_merged_turn_prefix": prefix}]
         else:
             live = merge_users(live)
+        if mode == "locked_growth":
+            engine._store._conn.execute("PRAGMA busy_timeout=20")
+            lock = sqlite3.connect(engine._store.db_path)
+            try:
+                lock.execute("BEGIN IMMEDIATE")
+                engine.ingest(live)
+                assert "locked" in engine._last_ingest_error
+                live = merge_users([*live, user("next", "u4")])
+                expected.append("next")
+                engine.ingest(live)
+                assert "locked" in engine._last_ingest_error
+                assert len(stored(engine)) == 6
+            finally:
+                lock.close()
         if mode == "after":
             engine, live = reopen(make, live)
         if mode not in {"batch", "lock", "partial"}:
@@ -715,6 +733,17 @@ def test_growing_user_anchor(make, monkeypatch, note, mode):
         rows = stored(engine)
         assert len(rows) == len(expected) + 5
         assert [r["content"] for r in rows if r["role"] == "user" or r["content"] == "Okay"] == [*expected, "Okay"]
+
+
+def test_answered_duplicate_does_not_consume_a_new_instruction(make):
+    source = [user("continue", "old"), {"role": "assistant", "content": "Done."}, *stopped_turn(False)]
+    source[2]["content"] = "continue"
+    live = tighten(make(), source)
+    live = merge_users([*live, user("continue", "u3"), user("line one\n\nline two", "u4")])
+    for _ in range(2):
+        engine, live = reopen(make, live)
+        engine.ingest(live)
+        assert counts(engine)["users"] == ["continue"] * 4 + ["line one\n\nline two"]
 
 
 def test_an_answered_request_is_not_put_back(engine) -> None:

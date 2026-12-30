@@ -370,6 +370,10 @@ class MainTightMixin:
                 fresh.clear()
 
         pieces = content.split("\n\n")
+        # A retry may contain several newly absorbed instructions. Only
+        # split on blank lines when the host confirms every boundary.
+        if len(pieces) == len(_row_uids(original)) and all(pieces):
+            return [(self._tight_row_key({"role": "user", "content": text}), text) for text in pieces]
         spans = sorted({key[3].count("\n\n") + 1 for key in known if key[0] == "user" and key[3]}, reverse=True)
         start = 0
         while start < len(pieces):
@@ -433,12 +437,18 @@ class MainTightMixin:
             if not (index < lead + 2 and self._is_replayed_context_scaffold_message(row))
         ]
         stored: List[tuple] = []
+        open_users: List[tuple] = []
         after = 0
         try:
             while page := self._store.get_lineage_messages_after(
                 self._session_id, self._conversation_id, after_store_id=after
             ):
-                stored.extend(self._tight_row_key(row) for row in page)
+                for row in page:
+                    stored.append(self._tight_row_key(row))
+                    if row.get("role") == "user":
+                        open_users.append(stored[-1])
+                    elif _is_delivered_reply(row):
+                        open_users.clear()
                 after = page[-1]["store_id"]
         except Exception as exc:  # a row stored twice is better than a lost one
             logger.warning("LCM tight replay check skipped (store read failed): %s", exc)
@@ -449,7 +459,17 @@ class MainTightMixin:
             for position, (index, row) in enumerate(rows)
             for key, text in self._tight_row_parts(row, original_by_index[index], known)
         ]
-        live_end, stored_end, size = self._tight_replay_run([key for _, key, _ in parts], stored)
+        keys = [key for _, key, _ in parts]
+        live_end, stored_end, size = self._tight_replay_run(keys, stored)
+        # Tightening can remove every tool between pinned users and the
+        # last user. Match that projected tail in order, including repeated
+        # instructions. Never borrow occurrences from an answered turn or
+        # advance to a later equal run in the newly appended suffix.
+        if stored and stored[-1][0] == "user" and len(open_users) > size:
+            for count in range(min(len(keys), len(open_users)), size, -1):
+                if keys[:count] == open_users[-count:]:
+                    live_end, stored_end, size = count, len(stored), count
+                    break
         earlier = Counter(stored[:stored_end - size])
         fresh: Dict[int, List[str]] = {}
         total = Counter(position for position, _, _ in parts)
@@ -461,6 +481,9 @@ class MainTightMixin:
         kept = []
         for position, texts in fresh.items():
             index, row = rows[position]
+            if len(texts) > 1 and total[position] == len(_row_uids(original_by_index[index])):
+                kept.extend((index, {**row, "content": text}) for text in texts)
+                continue
             if len(texts) < total[position]:
                 row = {**row, "content": "\n\n".join(texts)}  # only the new part of a merged row
             kept.append((index, row))
