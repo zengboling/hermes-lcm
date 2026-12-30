@@ -608,6 +608,7 @@ def merge_users(messages: list[dict]) -> list[dict]:
             merged[-1] = {
                 **merged[-1],
                 "content": merged[-1]["content"] + "\n\n" + row["content"],
+                "_merged_turn_prefix": merged[-1]["content"],
                 "_absorbed_message_uids": [*merged[-1].get("_absorbed_message_uids", []), row["message_uid"]],
             }
         else:
@@ -750,3 +751,99 @@ def test_an_answered_request_is_not_put_back(engine) -> None:
     messages = [user("Old task.", "u1"), *group("huge", 88_000), {"role": "assistant", "content": "Done."}, user("continue", "u2")]
     live = tighten(engine, messages)
     assert [m["message_uid"] for m in live if m.get("message_uid")] == ["u2"]
+
+@pytest.mark.parametrize("seed", range(102))
+def test_host_merge_preserves_turn(make, monkeypatch, seed):
+    import random
+    import sqlite3
+
+    repair = pytest.importorskip("session_rules.turns").repair_message_sequence
+    rng = random.Random(20261229 + seed)
+    samples = ["continue", "continue", "continue\n\nB", "A\n\nB", "C\n\nD", "first\n\n\n\nlast"]
+    uid = rng.choice(["yes", "none", "strip"])
+    notes = rng.choices(samples, k=rng.randint(1, 4))
+    before, after, lock, partial = rng.choices([True, False], k=4)
+    source = stopped_turn(False)
+    source[0]["content"] = rng.choice(samples)
+    source[-1]["content"] = rng.choice(samples)
+    if seed < 6:
+        source[0]["content"] = source[-1]["content"] = "continue"
+        uid = ["yes", "none", "strip"][seed // 2]
+        notes = ["continue\n\nB", "C"] if seed < 2 else (["continue"] * 2 if seed % 2 else samples[3:5])
+        before = after = partial = False
+        lock = seed == 1
+    if uid == "none":
+        for row in source:
+            row.pop("message_uid", None)
+    engine = make()
+    live = tighten(engine, source)
+    engine.ingest(live)
+    if uid == "strip":
+        for row in live:
+            row.pop("message_uid", None)
+    if before:
+        engine, live = reopen(make, live)
+        engine.ingest(live)
+    assert [row["content"] for row in live[-2:]] == [source[0]["content"], source[-1]["content"]]
+    baseline = [(r["role"], r["content"]) for r in stored(engine)]
+    assert len(baseline) == 6
+    assert [text for role, text in baseline if role == "user"] == [source[0]["content"], source[-1]["content"]]
+    for i, note in enumerate(notes):
+        live.append(user(note, f"u{i+3}") if uid == "yes" else {"role": "user", "content": note})
+        repair(None, live)
+        if lock and not i:
+            engine._store._conn.execute("PRAGMA busy_timeout=10")
+            db = sqlite3.connect(engine._store.db_path)
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                engine.ingest(live)
+                assert "locked" in engine._last_ingest_error
+            finally:
+                db.close()
+    if after:
+        engine, live = reopen(make, live)
+    live.append({"role": "assistant", "content": "Okay"})
+    if partial:
+        append = engine._store._append_protected_batch
+
+        def fail(sid, rows, estimates, **kw):
+            append(sid, rows[:1], estimates[:1], **kw)
+            raise OSError("partial write")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(engine._store, "_append_protected_batch", fail)
+            engine.ingest(live)
+            assert "partial write" in engine._last_ingest_error
+    for step in range(3):
+        if step == 2:
+            engine, live = reopen(make, live)
+        engine.ingest(live)
+        actual = [(r["role"], r["content"]) for r in stored(engine)]
+        assert actual[:6] == baseline
+        if not step:
+            first = actual[6:]
+            assert first[-1:] == [("assistant", "Okay")]
+            remaining = notes[:]
+            for role, text in first[:-1]:
+                assert role == "user"
+                while remaining and text != remaining[0]:
+                    assert text.startswith(remaining[0] + "\n\n"), (seed, first, notes)
+                    text = text[len(remaining.pop(0)) + 2:]
+                assert remaining and text == remaining.pop(0)
+            assert not remaining, (seed, first, notes)
+        assert actual[6:] == first
+
+def test_merge_followed_by_intentional_resend(make):
+    source = stopped_turn(False)
+    source[0]["content"] = "continue"
+    engine = make()
+    live = tighten(engine, source)
+    engine.ingest(live)
+    live = merge_users([*live, user("continue", "u3")])
+    live += [{"role": "assistant", "content": "Okay"}, user("continue", "u4")]
+    for _ in range(2):
+        engine.ingest(live)
+        assert [(r["role"], r["content"]) for r in stored(engine)[6:]] == [
+            ("user", "continue"), ("assistant", "Okay"), ("user", "continue")
+        ]
+        engine, live = reopen(make, live)

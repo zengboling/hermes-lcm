@@ -225,7 +225,7 @@ class MainTightMixin:
         present = {uid for row in body for uid in _row_uids(row)}
         missing = [
             row for row in pinned
-            if not any(row is other or row == other for other in body)
+            if not any(row is other for other in body)
             and not (_row_uids(row) and _row_uids(row) <= present)
         ]
         at = max(0, len(body) - tail_count)
@@ -275,15 +275,15 @@ class MainTightMixin:
         if key[0] == "user":
             # The host folds adjacent turns into one row. Even an exact
             # text match elsewhere must not hide the anchor's new suffix.
-            for row in messages:
-                if row.get("role") != "user" or self._child_row_key(row) == key:
-                    continue
-                prefix = row.get("_merged_turn_prefix")
-                if (uids and uids < _row_uids(row)) or (
-                    self._tight_merge_prefix(row) and (prefix == key[3] or prefix.endswith("\n\n" + key[3]))
-                ):
-                    self._ingest_cursor = 0
-                    return True
+            if expected < len(messages) and self._child_row_key(messages[expected]) == key:
+                return False
+            # Several folds can erase every UID and put the anchor in
+            # the middle of the host prefix. Reconcile from the store.
+            if any(row.get("role") == "user" and (
+                self._tight_merge_prefix(row) or len(_row_uids(row)) > 1
+            ) for row in messages):
+                self._ingest_cursor = 0
+                return True
         found = [i for i, message in enumerate(messages) if self._child_row_key(message) == key]
         if not found and uids:  # merged into the user row before it
             found = [i for i, message in enumerate(messages) if uids <= _row_uids(message)]
@@ -349,47 +349,48 @@ class MainTightMixin:
         return bool(isinstance(prefix, str) and prefix and isinstance(content, str) and content.startswith(prefix + "\n\n"))
 
     def _tight_row_parts(
-        self, row: Dict[str, Any], original: Dict[str, Any], known: Counter
+        self, row: Dict[str, Any], original: Dict[str, Any], known: Counter,
+        turns: List[List[tuple]],
     ) -> List[tuple[tuple, str]]:
-        """(key, text) of a row; several if the host merged user rows into it."""
+        """Expose whole stored constituents, never guessed paragraph boundaries."""
         key = self._tight_row_key(row)
         if key not in known and self._tight_row_key(original) in known:
             key = self._tight_row_key(original)
         content = row.get("content")
-        if key in known or row.get("role") != "user" or not isinstance(content, str) or (
-            len(_row_uids(original)) < 2 and not self._tight_merge_prefix(original)
+        witness = self._tight_merge_prefix(original) and original.get("content") == content
+        if row.get("role") != "user" or not isinstance(content, str) or (
+            len(_row_uids(original)) < 2 and not witness
         ):
             return [(key, "")]
-        parts: List[tuple[tuple, str]] = []
-        fresh: List[str] = []
 
-        def flush() -> None:
-            if fresh:
-                text = "\n\n".join(fresh)
-                parts.append((self._tight_row_key({"role": "user", "content": text}), text))
-                fresh.clear()
-
-        pieces = content.split("\n\n")
-        # A retry may contain several newly absorbed instructions. Only
-        # split on blank lines when the host confirms every boundary.
-        if len(pieces) == len(_row_uids(original)) and all(pieces):
-            return [(self._tight_row_key({"role": "user", "content": text}), text) for text in pieces]
-        spans = sorted({key[3].count("\n\n") + 1 for key in known if key[0] == "user" and key[3]}, reverse=True)
-        start = 0
-        while start < len(pieces):
-            for span in spans:
-                text = "\n\n".join(pieces[start:start + span])
-                part = self._tight_row_key({"role": "user", "content": text})
-                if part in known:
-                    flush()
-                    parts.append((part, text))
-                    start += span
-                    break
-            else:
-                fresh.append(pieces[start])
-                start += 1
-        flush()
-        return parts
+        # Tightening keeps a suffix of the unanswered requests, even
+        # when intervening tools disappear. A reply closes that sequence.
+        # Work backwards by turn for replays containing later answers.
+        # Match raw bytes, not whitespace-normalized replay keys.
+        for turn in reversed(turns):
+            for start, (_, first) in enumerate(turn):
+                if not first or not content.startswith(first):
+                    continue
+                pos = 0
+                for stored_key, text in turn[start:]:
+                    if not text or not content.startswith(text, pos):
+                        break
+                    pos += len(text)
+                    if pos < len(content) and not content.startswith("\n\n", pos):
+                        break
+                    pos += 2
+                else:
+                    parts = turn[start:]
+                    if pos > len(content):
+                        return parts
+                    # Only the final fold has a known boundary. Its left
+                    # side may itself contain several opaque messages.
+                    prefix = original.get("_merged_turn_prefix") if witness else None
+                    suffix = [content[pos:]]
+                    if prefix and len(prefix) > pos:
+                        suffix = [prefix[pos:], content[len(prefix) + 2:]]
+                    return parts + [(self._tight_row_key({"role": "user", "content": s}), s) for s in suffix]
+        return [(key, "")]
 
     @staticmethod
     def _tight_replay_run(live: List[tuple], stored: List[tuple]) -> tuple[int, int, int]:
@@ -437,7 +438,7 @@ class MainTightMixin:
             if not (index < lead + 2 and self._is_replayed_context_scaffold_message(row))
         ]
         stored: List[tuple] = []
-        open_users: List[tuple] = []
+        turns: List[List[tuple]] = [[]]
         after = 0
         try:
             while page := self._store.get_lineage_messages_after(
@@ -446,18 +447,19 @@ class MainTightMixin:
                 for row in page:
                     stored.append(self._tight_row_key(row))
                     if row.get("role") == "user":
-                        open_users.append(stored[-1])
-                    elif _is_delivered_reply(row):
-                        open_users.clear()
+                        turns[-1].append((stored[-1], row.get("content")))
+                    elif turns[-1] and _is_delivered_reply(row):
+                        turns.append([])
                 after = page[-1]["store_id"]
         except Exception as exc:  # a row stored twice is better than a lost one
             logger.warning("LCM tight replay check skipped (store read failed): %s", exc)
             return rows
+        open_users = [key for key, _ in turns[-1]]
         known = Counter(stored)
         parts = [
             (position, key, text)
             for position, (index, row) in enumerate(rows)
-            for key, text in self._tight_row_parts(row, original_by_index[index], known)
+            for key, text in self._tight_row_parts(row, original_by_index[index], known, turns)
         ]
         keys = [key for _, key, _ in parts]
         live_end, stored_end, size = self._tight_replay_run(keys, stored)
@@ -481,7 +483,7 @@ class MainTightMixin:
         kept = []
         for position, texts in fresh.items():
             index, row = rows[position]
-            if len(texts) > 1 and total[position] == len(_row_uids(original_by_index[index])):
+            if len(texts) > 1 and len(texts) < total[position]:
                 kept.extend((index, {**row, "content": text}) for text in texts)
                 continue
             if len(texts) < total[position]:
