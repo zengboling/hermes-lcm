@@ -461,6 +461,36 @@ class MainTightMixin:
                 if field in original:
                     user[field] = original[field]
             pieces = self._split_live_user(user)
+            has_layout = pieces[0] is not user
+            if not has_layout:
+                # Removed live spans need not leave a contiguous store run:
+                # a correction or late UID can follow an obsolete copy. Walk
+                # receipts in host order, verifying every complete original.
+                ids = self._turn_ids(user)
+                text = user.get("content")
+                matched = []
+                while ids and ids[0] in owners and isinstance(text, str):
+                    t, j = owners[ids[0]]
+                    old_key, raw, group, _ = turns[t][j]
+                    if not raw or ids[:len(group)] != group or not text.startswith(raw):
+                        break
+                    if text != raw and not text.startswith(raw + "\n\n"):
+                        break
+                    matched.append((old_key, index, user, False))
+                    ids = ids[len(group):]
+                    if text == raw:
+                        if not ids:
+                            turn, offset = t, j + 1
+                            parts.extend(matched)
+                            pieces = []
+                        break
+                    text = text[len(raw) + 2:]
+                    if ids and not any(uid in owners for uid in ids):
+                        # An anonymous row can still precede the next UID.
+                        turn, offset = t, j + 1
+                        parts.extend(matched)
+                        pieces = [self._user_piece(user, text, ids)]
+                        break
             # Collapse only a previously committed group; a subsequent
             # append with a live layout must still split every new turn.
             grouped = []
@@ -524,7 +554,10 @@ class MainTightMixin:
                     if known and ids and ids[:len(known)] != known:
                         break
                     exact = text == raw or (not isinstance(text, str) and key == old_key)
-                    if not exact and not (isinstance(text, str) and raw and text.startswith(raw + "\n\n")):
+                    # Never peel a stored paragraph off a validated constituent.
+                    if not exact and (has_layout or not (
+                        isinstance(text, str) and raw and text.startswith(raw + "\n\n")
+                    )):
                         break
                     # Unmapped old rows have no recoverable identity. Only
                     # consume their literal prefix, one occurrence at a time.

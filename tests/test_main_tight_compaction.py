@@ -923,3 +923,45 @@ def test_turn_identity_is_atomic(engine):
     store._conn.execute("DROP TRIGGER fail_uid")
     ids = store._append_protected_batch(SID, [{**user("x\n\ny", "z"), "_absorbed_message_uids": ["a"]}])
     assert store.user_turn_ids(ids) == {ids[0]: ["z", "a"]}
+
+
+@pytest.mark.parametrize("mode", ["late", "first", "second"])
+@pytest.mark.parametrize("partial", [False, True])
+def test_layout_conflict_survives_reload(make, monkeypatch, mode, partial):
+    repair = pytest.importorskip("session_rules.turns").repair_message_sequence
+    engine = make()
+    source = stopped_turn(False)
+    source[0]["content"] = "continue"
+    if mode == "late":
+        source[-1].pop("message_uid")
+    live = tighten(engine, source)
+    engine.ingest(live)
+    assert len(stored(engine)) == 6
+    changed = "continue" if mode == "late" else "continue\n\nX"
+    if mode == "late":
+        live[-1]["message_uid"] = "late"
+    else:
+        live[-2 if mode == "first" else -1]["content"] = changed
+    live.append(user("continue", "u3"))
+    repair(object(), live)
+    assert len(live[-1]["_merged_turn_spans"]) == 3
+    live.append({"role": "assistant", "content": "Okay"})
+    if partial:
+        append = engine._store._append_protected_batch
+
+        def stop(sid, rows, estimates, **kw):
+            append(sid, rows[:1], estimates[:1], **kw)
+            raise OSError("interrupt")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(engine._store, "_append_protected_batch", stop)
+            engine.ingest(live)
+            assert "interrupt" in engine._last_ingest_error
+    for i in range(4):
+        engine.ingest(live)
+        assert [(r["role"], r["content"]) for r in stored(engine)[6:]] == [
+            ("user", changed), ("user", "continue"), ("assistant", "Okay")
+        ], i
+        engine, live = reopen(make, live)
+        if i:
+            live[-2].pop("_merged_turn_spans", None)
