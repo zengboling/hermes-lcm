@@ -478,6 +478,18 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     allowed = set(_V5_CORE_TABLE_COLUMNS) | set(_V5_CORE_PRESENCE_ONLY)
     for fts in _V5_CORE_PRESENCE_ONLY:
         allowed.update(get_fts_shadow_table_names(fts))
+    # Optional identity receipts do not change the core version. Do not
+    # whitelist a family prefix or permit unknown future columns.
+    if "user_turn_ids" in tables:
+        try:
+            shape = [(row[1], row[2], row[3], row[5]) for row in conn.execute(
+                "PRAGMA table_xinfo(user_turn_ids)"
+            )]
+        except sqlite3.DatabaseError:
+            return VERSION_MISMATCH_GENUINELY_NEWER
+        if shape != [("store_id", "INTEGER", 1, 1), ("uid", "TEXT", 1, 2), ("tight", "INTEGER", 1, 0)]:
+            return VERSION_MISMATCH_GENUINELY_NEWER
+        allowed.add("user_turn_ids")
     for table in tables:
         if table in allowed:
             continue

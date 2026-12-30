@@ -730,3 +730,16 @@ def test_doctor_repair_schema_stamp_apply_refuses_genuinely_newer(tmp_path):
     # No backup and no mutation on the refused path.
     assert "backup_path:" not in applied
     assert _stored_version(db_path) == db_bootstrap.SCHEMA_VERSION + 1
+
+def test_optional_turn_ids_reject_future_columns(tmp_path):
+    path = tmp_path / "lcm.db"
+    _build_v5_db(path)
+    conn = sqlite3.connect(path)
+    try:
+        assert classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_INTERIM_STAMP
+        conn.execute("ALTER TABLE user_turn_ids ADD COLUMN future TEXT")
+        assert classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_GENUINELY_NEWER
+        conn.execute("DROP TABLE user_turn_ids")
+        assert classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_INTERIM_STAMP
+    finally:
+        conn.close()
