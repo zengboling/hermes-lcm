@@ -393,6 +393,14 @@ class MessageStore:
             CREATE INDEX IF NOT EXISTS idx_msg_session_ts
                 ON messages(session_id, timestamp);
 
+            CREATE TABLE IF NOT EXISTS user_turn_ids (
+                store_id INTEGER NOT NULL REFERENCES messages(store_id) ON DELETE CASCADE,
+                uid TEXT NOT NULL,  -- empty sentinel distinguishes anonymous from legacy
+                tight INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (store_id, uid)
+            );
+            CREATE TRIGGER IF NOT EXISTS user_turn_ids_delete AFTER DELETE ON messages
+            BEGIN DELETE FROM user_turn_ids WHERE store_id = OLD.store_id; END;
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT
@@ -605,7 +613,34 @@ class MessageStore:
                     ),
                 )
                 ids.append(cur.lastrowid)
+                if msg.get("role") == "user":
+                    absorbed = msg.get("_absorbed_message_uids")
+                    uids = [msg.get("message_uid"), *(absorbed if isinstance(absorbed, list) else [])]
+                    self._conn.executemany(
+                        "INSERT INTO user_turn_ids(store_id, uid, tight) VALUES (?, ?, ?)",
+                        [(cur.lastrowid, uid, int(bool(msg.get("_lcm_tight_write")))) for uid in dict.fromkeys(
+                            u for u in uids if isinstance(u, str) and u.strip()
+                        )] or [(cur.lastrowid, "", 0)],
+                    )
         return ids
+
+    def has_tight_uid(self, session_id: str, uid: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM messages m JOIN user_turn_ids u ON u.store_id=m.store_id "
+            "WHERE m.session_id=? AND u.uid=? AND u.tight=1 LIMIT 1", (session_id, uid)
+        ).fetchone() is not None
+
+    def user_turn_ids(self, ids: List[int]) -> Dict[int, List[str]]:
+        """Lookup only within the caller's lineage; preserve absorbed UID order."""
+        result: Dict[int, List[str]] = {}
+        for start in range(0, len(ids), 500):
+            batch = ids[start:start + 500]
+            marks = ",".join("?" for _ in batch)
+            for sid, uid in self._conn.execute(
+                f"SELECT store_id, uid FROM user_turn_ids WHERE store_id IN ({marks}) ORDER BY rowid", batch
+            ):
+                result.setdefault(sid, []).append(uid)
+        return result
 
     def reassign_session_messages(self, old_session_id: str, new_session_id: str) -> int:
         """Move all persisted messages from one session_id to another."""

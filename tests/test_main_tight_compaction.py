@@ -695,7 +695,7 @@ def test_growing_user_anchor(make, monkeypatch, note, mode, same_text):
                 engine.ingest(live)
                 assert "locked" in engine._last_ingest_error
                 live = merge_users([*live, user("next", "u4")])
-                expected.append("next")
+                expected[-1] += "\n\nnext"  # replay has no constituent layout
                 engine.ingest(live)
                 assert "locked" in engine._last_ingest_error
                 assert len(stored(engine)) == 6
@@ -744,7 +744,7 @@ def test_answered_duplicate_does_not_consume_a_new_instruction(make):
     for _ in range(2):
         engine, live = reopen(make, live)
         engine.ingest(live)
-        assert counts(engine)["users"] == ["continue"] * 4 + ["line one\n\nline two"]
+        assert counts(engine)["users"] == ["continue"] * 3 + ["continue\n\nline one\n\nline two"]
 
 
 def test_an_answered_request_is_not_put_back(engine) -> None:
@@ -847,3 +847,79 @@ def test_merge_followed_by_intentional_resend(make):
             ("user", "continue"), ("assistant", "Okay"), ("user", "continue")
         ]
         engine, live = reopen(make, live)
+
+@pytest.mark.parametrize("layout", [True, False])
+@pytest.mark.parametrize("partial", [True, False])
+def test_cross_turn_replay(make, monkeypatch, layout, partial):
+    repair = pytest.importorskip("session_rules.turns").repair_message_sequence
+    engine = make()
+    source = stopped_turn(False)
+    source[0]["content"] = "continue"
+    live = tighten(engine, source)
+    engine.ingest(live)
+    expected = []
+    for i, notes in enumerate([["C"], ["continue", "continue"], ["A\n\nB", "C"]]):
+        for j, text in enumerate(notes):
+            live.append(user(text, f"n{i}-{j}"))
+            repair(object() if layout else None, live)
+        if not layout:
+            live[-1]["_merged_turn_prefix"] = "A"
+        live.append({"role": "assistant", "content": "Okay"})
+        expected.extend(("user", x) for x in (notes if layout else ["\n\n".join(notes)]))
+        expected.append(("assistant", "Okay"))
+        if partial:
+            append = engine._store._append_protected_batch
+
+            def stop(sid, rows, estimates, **kw):
+                append(sid, rows[:1], estimates[:1], **kw)
+                raise OSError("interrupt")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(engine._store, "_append_protected_batch", stop)
+                engine.ingest(live)
+                assert "interrupt" in engine._last_ingest_error
+        for _ in range(3):
+            engine.ingest(live)
+            assert [(r["role"], r["content"]) for r in stored(engine)[6:]] == expected
+            engine, live = reopen(make, live)
+            for row in live:
+                row.pop("_merged_turn_spans", None)
+
+@pytest.mark.parametrize("mode", ["late", "conflict", "anonymous", "invalid"])
+def test_uncertain_identities_do_not_grow(make, mode):
+    repair = pytest.importorskip("session_rules.turns").repair_message_sequence
+    engine = make()
+    source = stopped_turn(False)
+    if mode == "late":
+        source[-1].pop("message_uid")
+    live = tighten(engine, source)
+    engine.ingest(live)
+    if mode == "late":
+        live[-1]["message_uid"] = "late"
+    if mode == "conflict":
+        live[-2]["content"] = "edited"
+    live.append({"role": "user", "content": "A\n\nB"} if mode == "anonymous" else user("A\n\nB", "u3"))
+    repair(object(), live)
+    if mode != "anonymous":
+        live[-1]["_merged_turn_spans"] = [["u1", 1]] if mode == "invalid" else None
+    expected = {"late": "continue\n\nA\n\nB", "conflict": live[-1]["content"]}.get(mode, "A\n\nB")
+    live.append({"role": "assistant", "content": "Okay"})
+    for _ in range(3):
+        engine.ingest(live)
+        assert [(r["role"], r["content"]) for r in stored(engine)[6:]] == [("user", expected), ("assistant", "Okay")]
+        engine, live = reopen(make, live)
+        live[-2].pop("_merged_turn_spans", None)
+
+
+def test_turn_identity_is_atomic(engine):
+    import sqlite3
+
+    store = engine._store
+    store._conn.execute("CREATE TEMP TRIGGER fail_uid BEFORE INSERT ON user_turn_ids "
+                        "BEGIN SELECT RAISE(ABORT, 'uid error'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="uid error"):
+        store._append_protected_batch(SID, [user("x", "u")])
+    assert not stored(engine)
+    store._conn.execute("DROP TRIGGER fail_uid")
+    ids = store._append_protected_batch(SID, [{**user("x\n\ny", "z"), "_absorbed_message_uids": ["a"]}])
+    assert store.user_turn_ids(ids) == {ids[0]: ["z", "a"]}

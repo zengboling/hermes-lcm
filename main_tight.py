@@ -273,17 +273,11 @@ class MainTightMixin:
             return self._is_tightened_context(messages)
         expected = self._ingest_cursor - 1
         if key[0] == "user":
-            # The host folds adjacent turns into one row. Even an exact
-            # text match elsewhere must not hide the anchor's new suffix.
-            if expected < len(messages) and self._child_row_key(messages[expected]) == key:
+            if (expected < len(messages) and self._child_row_key(messages[expected]) == key
+                    and uids == _row_uids(messages[expected])):
                 return False
-            # Several folds can erase every UID and put the anchor in
-            # the middle of the host prefix. Reconcile from the store.
-            if any(row.get("role") == "user" and (
-                self._tight_merge_prefix(row) or len(_row_uids(row)) > 1
-            ) for row in messages):
-                self._ingest_cursor = 0
-                return True
+            self._ingest_cursor = 0
+            return True
         found = [i for i, message in enumerate(messages) if self._child_row_key(message) == key]
         if not found and uids:  # merged into the user row before it
             found = [i for i, message in enumerate(messages) if uids <= _row_uids(message)]
@@ -343,54 +337,43 @@ class MainTightMixin:
         return role, result_id, calls, self._replay_dedupe_text(row.get("content")) if text else ""
 
     @staticmethod
-    def _tight_merge_prefix(row: Dict[str, Any]) -> bool:
-        """A host merge witness survives even when there are no message UIDs."""
-        prefix, content = row.get("_merged_turn_prefix"), row.get("content")
-        return bool(isinstance(prefix, str) and prefix and isinstance(content, str) and content.startswith(prefix + "\n\n"))
+    def _turn_ids(row):
+        absorbed = row.get("_absorbed_message_uids")
+        values = [row.get("message_uid"), *(absorbed if isinstance(absorbed, list) else [])]
+        return [v for v in values if isinstance(v, str) and v.strip()]
 
-    def _tight_row_parts(
-        self, row: Dict[str, Any], original: Dict[str, Any], known: Counter,
-        turns: List[List[tuple]],
-    ) -> List[tuple[tuple, str]]:
-        """Expose whole stored constituents, never guessed paragraph boundaries."""
-        key = self._tight_row_key(row)
-        if key not in known and self._tight_row_key(original) in known:
-            key = self._tight_row_key(original)
-        content = row.get("content")
-        witness = self._tight_merge_prefix(original) and original.get("content") == content
-        if row.get("role") != "user" or not isinstance(content, str) or (
-            len(_row_uids(original)) < 2 and not witness
-        ):
-            return [(key, "")]
+    @classmethod
+    def _split_live_user(cls, row):
+        """Validate host spans against the protected text and ordered identities.
 
-        # Tightening keeps a suffix of the unanswered requests, even
-        # when intervening tools disappear. A reply closes that sequence.
-        # Work backwards by turn for replays containing later answers.
-        # Match raw bytes, not whitespace-normalized replay keys.
-        for turn in reversed(turns):
-            for start, (_, first) in enumerate(turn):
-                if not first or not content.startswith(first):
-                    continue
-                pos = 0
-                for stored_key, text in turn[start:]:
-                    if not text or not content.startswith(text, pos):
-                        break
-                    pos += len(text)
-                    if pos < len(content) and not content.startswith("\n\n", pos):
-                        break
-                    pos += 2
-                else:
-                    parts = turn[start:]
-                    if pos > len(content):
-                        return parts
-                    # Only the final fold has a known boundary. Its left
-                    # side may itself contain several opaque messages.
-                    prefix = original.get("_merged_turn_prefix") if witness else None
-                    suffix = [content[pos:]]
-                    if prefix and len(prefix) > pos:
-                        suffix = [prefix[pos:], content[len(prefix) + 2:]]
-                    return parts + [(self._tight_row_key({"role": "user", "content": s}), s) for s in suffix]
-        return [(key, "")]
+        A replay can have an opaque span owning several unknown offsets. Never
+        split that span using a paragraph count or a stale merge prefix.
+        """
+        spans, text = row.get("_merged_turn_spans"), row.get("content")
+        if not isinstance(spans, list) or not spans or not isinstance(text, str):
+            return [row]
+        parts, ids, pos = [], [], 0
+        for span in spans:
+            if not isinstance(span, list) or len(span) != 2:
+                return [row]
+            uid, size = span
+            if type(size) is not int or size <= 0 or (uid is not None and not isinstance(uid, str)):
+                return [row]
+            if pos and text[pos:pos + 2] != "\n\n":
+                return [row]
+            pos += 2 if pos else 0
+            if uid:
+                ids.append(uid)
+            parts.append(cls._user_piece(row, text[pos:pos + size], [uid] if uid else []))
+            pos += size
+        return parts if pos == len(text) and ids == cls._turn_ids(row) and len(set(ids)) == len(ids) else [row]
+
+    @staticmethod
+    def _user_piece(row, text, ids):
+        piece = dict(row, content=text, message_uid=ids[0] if ids else None, _absorbed_message_uids=ids[1:])
+        for key in ("_merged_turn_spans", "_merged_turn_prefix", "api_content"):
+            piece.pop(key, None)
+        return piece
 
     @staticmethod
     def _tight_replay_run(live: List[tuple], stored: List[tuple]) -> tuple[int, int, int]:
@@ -438,57 +421,147 @@ class MainTightMixin:
             if not (index < lead + 2 and self._is_replayed_context_scaffold_message(row))
         ]
         stored: List[tuple] = []
-        turns: List[List[tuple]] = [[]]
+        turns = [[]]
+        owners = {}
         after = 0
         try:
             while page := self._store.get_lineage_messages_after(
                 self._session_id, self._conversation_id, after_store_id=after
             ):
+                mapping = self._store.user_turn_ids([r["store_id"] for r in page if r["role"] == "user"])
                 for row in page:
                     stored.append(self._tight_row_key(row))
                     if row.get("role") == "user":
-                        turns[-1].append((stored[-1], row.get("content")))
+                        registered = mapping.get(row["store_id"], [])
+                        ids = [uid for uid in registered if uid]
+                        for uid in ids:
+                            owners[uid] = len(turns) - 1, len(turns[-1])
+                        turns[-1].append((stored[-1], row.get("content"), ids, bool(registered)))
                     elif turns[-1] and _is_delivered_reply(row):
                         turns.append([])
                 after = page[-1]["store_id"]
         except Exception as exc:  # a row stored twice is better than a lost one
             logger.warning("LCM tight replay check skipped (store read failed): %s", exc)
             return rows
-        open_users = [key for key, _ in turns[-1]]
-        known = Counter(stored)
-        parts = [
-            (position, key, text)
-            for position, (index, row) in enumerate(rows)
-            for key, text in self._tight_row_parts(row, original_by_index[index], known, turns)
-        ]
-        keys = [key for _, key, _ in parts]
-        live_end, stored_end, size = self._tight_replay_run(keys, stored)
-        # Tightening can remove every tool between pinned users and the
-        # last user. Match that projected tail in order, including repeated
-        # instructions. Never borrow occurrences from an answered turn or
-        # advance to a later equal run in the newly appended suffix.
-        if stored and stored[-1][0] == "user" and len(open_users) > size:
-            for count in range(min(len(keys), len(open_users)), size, -1):
-                if keys[:count] == open_users[-count:]:
-                    live_end, stored_end, size = count, len(stored), count
-                    break
-        earlier = Counter(stored[:stored_end - size])
-        fresh: Dict[int, List[str]] = {}
-        total = Counter(position for position, _, _ in parts)
-        for number, (position, key, text) in enumerate(parts):
-            if number < live_end - size and earlier[key] > 0:
-                earlier[key] -= 1  # a kept user row from before the tail
-            elif not live_end - size <= number < live_end:
-                fresh.setdefault(position, []).append(text)
-        kept = []
-        for position, texts in fresh.items():
-            index, row = rows[position]
-            if len(texts) > 1 and len(texts) < total[position]:
-                kept.extend((index, {**row, "content": text}) for text in texts)
+        # Align the first retained request to its turn, then advance only
+        # forwards. A delivered reply closes that turn even on partial retry.
+        # Each part is either a known row, a fresh user piece, or a non-user
+        # still subject to the ordinary tail check.
+        parts = []
+        turn = offset = None
+        for index, row in rows:
+            if row.get("role") != "user":
+                parts.append((self._tight_row_key(row), index, row, None))
+                if turn is not None and _is_delivered_reply(row):
+                    turn, offset = turn + 1, 0
                 continue
-            if len(texts) < total[position]:
-                row = {**row, "content": "\n\n".join(texts)}  # only the new part of a merged row
-            kept.append((index, row))
+            original = original_by_index[index]
+            user = dict(row)
+            for field in ("message_uid", "_absorbed_message_uids", "_merged_turn_spans"):
+                if field in original:
+                    user[field] = original[field]
+            pieces = self._split_live_user(user)
+            # Collapse only a previously committed group; a subsequent
+            # append with a live layout must still split every new turn.
+            grouped = []
+            pos = 0
+            while pos < len(pieces):
+                uid = pieces[pos].get("message_uid")
+                if isinstance(uid, str) and uid in owners:
+                    t, j = owners[uid]
+                    _, raw, group, _ = turns[t][j]
+                    chunk = pieces[pos:pos + len(group)]
+                    if (len(group) > 1 and [p.get("message_uid") for p in chunk] == group
+                            and "\n\n".join(p["content"] for p in chunk) == raw):
+                        grouped.append(self._user_piece(user, raw, group))
+                        pos += len(group)
+                        continue
+                grouped.append(pieces[pos])
+                pos += 1
+            for piece in grouped:
+                ids = self._turn_ids(piece)
+                start = len(parts)
+                text = piece.get("content")
+                key = self._tight_row_key(piece)
+                if ids and ids[0] in owners and piece.get("message_uid"):
+                    turn, offset = owners[ids[0]]
+                elif turn is None:
+                    turn, offset = len(turns), 0
+                    # Anonymous replay: prefer the longest *complete* stored
+                    # prefix, not a shorter same-text request in a later turn.
+                    best = 0
+                    for n in reversed(range(len(turns))):
+                        for j, (k, raw, known, registered) in enumerate(turns[n]):
+                            if ids and registered and piece.get("message_uid"):
+                                continue
+                            if not isinstance(text, str):
+                                if k == key and not best:
+                                    turn, offset, best = n, j, 1
+                                continue
+                            pos = 0
+                            for _, old, _, _ in turns[n][j:]:
+                                if not old or not text.startswith(old, pos):
+                                    break
+                                pos += len(old)
+                                if pos != len(text) and not text.startswith("\n\n", pos):
+                                    break
+                                if pos > best:
+                                    turn, offset, best = n, j, pos
+                                pos += 2
+                candidates = turns[turn] if turn < len(turns) else []
+                while offset < len(candidates):
+                    old_key, raw, known, registered = candidates[offset]
+                    if ids and ids[0] in owners and owners[ids[0]][0] == turn and not known:
+                        # A late identity was appended after its anonymous copy.
+                        # Skip the copy only when the registered text also fits.
+                        target = owners[ids[0]][1]
+                        registered_text = candidates[target][1]
+                        if target > offset and text == registered_text:
+                            offset = target
+                            continue
+                    if registered and not known and ids and ids[0] not in owners and piece.get("message_uid"):
+                        break  # Late identity or a genuine resend: preserve it.
+                    if known and ids and ids[:len(known)] != known:
+                        break
+                    exact = text == raw or (not isinstance(text, str) and key == old_key)
+                    if not exact and not (isinstance(text, str) and raw and text.startswith(raw + "\n\n")):
+                        break
+                    # Unmapped old rows have no recoverable identity. Only
+                    # consume their literal prefix, one occurrence at a time.
+                    if exact and ids and known and ids != known:
+                        break
+                    parts.append((old_key, index, piece, False))
+                    offset += 1
+                    if exact:
+                        piece = None
+                        break
+                    text = text[len(raw) + 2:]
+                    # An anonymous constituent before a registered UID does
+                    # not consume that UID. Old databases have no mapping.
+                    if known or (not registered and ids and ids[0] not in owners and piece.get("message_uid")):
+                        ids = ids[len(known) or 1:]
+                    piece = self._user_piece(piece, text, ids)
+                    key = self._tight_row_key(piece)
+                if piece is not None:
+                    if ids and ids[0] in owners and len(parts) > start:
+                        # Conflict in the middle of a known prefix: keep the
+                        # opaque input intact and bind its identities together.
+                        del parts[start:]
+                        piece, key = user, self._tight_row_key(user)
+                    parts.append((key, index, piece, True))
+        keys = [key for key, _, _, _ in parts]
+        live_end, stored_end, size = self._tight_replay_run(keys, stored)
+        earlier = Counter(stored[:stored_end - size])
+        kept = []
+        for number, (key, index, row, fresh) in enumerate(parts):
+            if fresh is None:
+                if number < live_end - size and earlier[key] > 0:
+                    earlier[key] -= 1
+                    continue
+                if live_end - size <= number < live_end:
+                    continue
+            if fresh is not False:
+                kept.append((index, row))
         self._last_ingest_reconciliation = {
             "action": "matched tightened context",
             "reason": "replayed tightened context" if size else "tightened context without stored tail",

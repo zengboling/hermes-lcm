@@ -5584,6 +5584,11 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             (self._ingest_cursor_needs_reconcile or cursor == 0) and self._is_tightened_context(messages)
         )
         if self._ingest_cursor_needs_reconcile:
+            # A replacement may have dropped the header. Only an explicit
+            # receipt for this tightened user can override a bare short replay.
+            if (not tight_replay and not self._owns_delegate_child() and n == 1
+                    and messages[0].get("role") == "user" and self._turn_ids(messages[0])):
+                tight_replay = self._store.has_tight_uid(self._session_id, self._turn_ids(messages[0])[0])
             reconcile_messages = [
                 original_msg
                 if (
@@ -5914,6 +5919,11 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
                 self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
                 return self._remember_active_replay_messages(messages, active_replay_messages)
 
+        if self._main_cursor_anchor is not None and not tight_replay:
+            messages_to_store_with_index = [
+                (idx, part) for idx, msg in messages_to_store_with_index
+                for part in (self._split_live_user(msg) if msg.get("role") == "user" else [msg])
+            ]
         protected_messages = protect_messages_for_ingest(
             [msg for _idx, msg in messages_to_store_with_index],
             session_id=self._session_id,
@@ -5949,6 +5959,9 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
                     )
                 active_replay_messages[absolute_idx] = stubbed_message
 
+        if tight_replay or self._main_cursor_anchor is not None:
+            protected_messages = [dict(msg, _lcm_tight_write=True) if msg.get("role") == "user" else msg
+                                  for msg in protected_messages]
         estimates = [count_message_tokens(m) for m in protected_messages]
         store, session_id, conversation_id = self._store, self._session_id, self._conversation_id
         # Freeze the intended protected row images before the writer is called;
@@ -5956,13 +5969,15 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         expected_text = tuple(map(_save_text, protected_messages)) if n <= _SAVE_EVIDENCE_LIMIT else ()
         host_metadata = tuple(_save_host_metadata(msg) if msg.get("_db_persisted") is True else None
                               for msg in protected_messages) if expected_text else ()
-        store_ids = store._append_protected_batch(
-            session_id,
-            protected_messages,
-            estimates,
-            source=self._session_platform,
-            conversation_id=conversation_id,
-        )
+        try:
+            store_ids = store._append_protected_batch(
+                session_id, protected_messages, estimates,
+                source=self._session_platform, conversation_id=conversation_id,
+            )
+        except Exception:
+            if tight_replay or self._main_cursor_anchor is not None:
+                self._ingest_cursor = 0
+            raise
         self._remember_session_end_append(
             store, session_id, conversation_id, messages, active_replay_messages,
             expected_text, host_metadata, store_ids, cursor,
