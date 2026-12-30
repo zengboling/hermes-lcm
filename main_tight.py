@@ -684,9 +684,9 @@ class MainTightMixin:
                     # A mismatch at an anonymous slot also invalidates the
                     # entire tentative split: the preceding paragraph may
                     # be part of an edited message rather than a boundary.
-                    if len(parts) > start and ((ids and ids[0] in owners) or (
-                        offset < len(candidates) and not candidates[offset][2]
-                        and candidates[offset][3] and ids
+                    if len(parts) > start and ids and (ids[0] in owners or (
+                        offset < len(candidates) and registered and not known
+                        and not (raw and (text == raw or text.startswith(raw + "\n\n")))
                     )):
                         # Conflict in the middle of a known prefix: keep the
                         # opaque input intact and bind its identities together.
