@@ -12,6 +12,7 @@ bring below the threshold gets exactly the same result as before.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 from collections import Counter
@@ -411,8 +412,45 @@ class MainTightMixin:
                         best = (live_end, stored_end, size)
         return best
 
+    @staticmethod
+    def _match_merge(text, slots, layout, receipts, positions, turn):
+        """Longest certified prefix. Layout boundaries outrank paragraph breaks."""
+        conflict = False
+        known = [v for v in slots if v]
+        if not known or not isinstance(text, str):
+            return None, False
+        for digest, size, prior, refs in receipts:
+            if turn is not None and positions[refs[0]][0] != turn:
+                continue
+            exact = size == len(text)
+            if conflict and not exact:
+                break
+            if not exact and not text.startswith("\n\n", size):
+                continue
+            if hashlib.sha256(text[:size].encode()).hexdigest() != digest:
+                continue
+            old = [v for v in prior if v]
+            if not old:
+                continue
+            if layout:
+                n = len(prior)
+                if sum(len(p["content"]) + 2 for p in layout[:n]) - 2 != size:
+                    continue
+            # Without spans the host omits anonymous slots. Accept additions
+            # only where an actual gap was recorded, never a changed UID.
+            if not layout and not exact and known[:len(old)] == old:
+                return (size, prior, refs), False
+            filled = slots[:len(prior)]
+            if (len(filled) == len(prior) and all(not a or a == b for a, b in zip(prior, filled))
+                    and (not exact or len(slots) == len(prior))):
+                return (size, filled, refs), False
+            if not layout and exact and known == old:
+                return (size, prior, refs), False
+            conflict |= exact
+        return None, conflict
+
     def _drop_stored_tight_rows(
-        self, rows: List[tuple[int, Dict[str, Any]]], *, original_by_index: List[Dict[str, Any]]
+        self, rows: List[tuple[int, Dict[str, Any]]], *, original_by_index: List[Dict[str, Any]], plans=None
     ) -> List[tuple[int, Dict[str, Any]]]:
         """Rows of a tightened list that the store lacks, for an engine that did not build the list."""
         lead = self._leading_anchor_count(original_by_index)
@@ -423,6 +461,9 @@ class MainTightMixin:
         stored: List[tuple] = []
         turns = [[]]
         owners = {}
+        versions = {}
+        positions, by_position, replies = {}, {}, {}
+        pending = []
         after = 0
         try:
             while page := self._store.get_lineage_messages_after(
@@ -432,14 +473,20 @@ class MainTightMixin:
                 for row in page:
                     stored.append(self._tight_row_key(row))
                     if row.get("role") == "user":
+                        location = len(turns) - 1, len(turns[-1])
+                        positions[row["store_id"]] = location
+                        by_position[location] = row["store_id"]
                         registered = mapping.get(row["store_id"], [])
                         ids = [uid for uid in registered if uid]
                         for uid in ids:
-                            owners[uid] = len(turns) - 1, len(turns[-1])
+                            owners[uid] = location
+                            versions.setdefault(uid, []).append(location)
                         turns[-1].append((stored[-1], row.get("content"), ids, bool(registered)))
                     elif turns[-1] and _is_delivered_reply(row):
+                        replies[len(turns)-1] = stored[-1]
                         turns.append([])
                 after = page[-1]["store_id"]
+            receipts = sorted(self._store.merge_receipts(positions), key=lambda item: -item[1])
         except Exception as exc:  # a row stored twice is better than a lost one
             logger.warning("LCM tight replay check skipped (store read failed): %s", exc)
             return rows
@@ -448,10 +495,17 @@ class MainTightMixin:
         # Each part is either a known row, a fresh user piece, or a non-user
         # still subject to the ordinary tail check.
         parts = []
-        turn = offset = None
+        turn = offset = certified = None
+        fresh_turn = False
         for index, row in rows:
             if row.get("role") != "user":
-                parts.append((self._tight_row_key(row), index, row, None))
+                key = self._tight_row_key(row)
+                accounted = certified is not None and replies.get(certified) == key
+                parts.append((key, index, row, True if fresh_turn and _is_delivered_reply(row)
+                              else False if accounted else None))
+                if _is_delivered_reply(row):
+                    certified = None
+                    fresh_turn = False
                 if turn is not None and _is_delivered_reply(row):
                     turn, offset = turn + 1, 0
                 continue
@@ -460,37 +514,65 @@ class MainTightMixin:
             for field in ("message_uid", "_absorbed_message_uids", "_merged_turn_spans"):
                 if field in original:
                     user[field] = original[field]
-            pieces = self._split_live_user(user)
+            pieces = layout = self._split_live_user(user)
             has_layout = pieces[0] is not user
-            if not has_layout:
-                # Removed live spans need not leave a contiguous store run:
-                # a correction or late UID can follow an obsolete copy. Walk
-                # receipts in host order, verifying every complete original.
-                ids = self._turn_ids(user)
-                text = user.get("content")
-                matched = []
-                while ids and ids[0] in owners and isinstance(text, str):
-                    t, j = owners[ids[0]]
-                    old_key, raw, group, _ = turns[t][j]
-                    if not raw or ids[:len(group)] != group or not text.startswith(raw):
-                        break
-                    if text != raw and not text.startswith(raw + "\n\n"):
-                        break
-                    matched.append((old_key, index, user, False))
-                    ids = ids[len(group):]
-                    if text == raw:
-                        if not ids:
-                            turn, offset = t, j + 1
-                            parts.extend(matched)
-                            pieces = []
-                        break
-                    text = text[len(raw) + 2:]
-                    if ids and not any(uid in owners for uid in ids):
-                        # An anonymous row can still precede the next UID.
-                        turn, offset = t, j + 1
-                        parts.extend(matched)
-                        pieces = [self._user_piece(user, text, ids)]
-                        break
+            text = original.get("content")
+            slots = ([p.get("message_uid") for p in pieces] if has_layout else self._turn_ids(user))
+            refs = []
+            match, conflict = self._match_merge(text, slots, pieces if has_layout else [], receipts, positions, turn)
+            if match:
+                size, prefix, previous = match
+                refs.extend(previous)
+                for ref in refs:
+                    t, j = positions[ref]
+                    parts.append((turns[t][j][0], index, user, False))
+                turn, offset = t, j + 1
+                certified = turn
+                if size == len(text):
+                    if prefix == slots and not any(r == refs and u == slots and size == length
+                                                   for _, length, u, r in receipts):
+                        pending.append((text, slots, refs))
+                    continue
+                if has_layout:
+                    pieces = pieces[len(prefix):]
+                else:
+                    remaining = slots[sum(bool(v) for v in prefix):]
+                    slots = prefix + remaining
+                    pieces = [self._user_piece(user, text[size + 2:], remaining)]
+            # An earlier version may predate the first receipt (e.g. the
+            # original request separated from its continuation by tools).
+            # Verify a whole prior layout, never infer a new split from it.
+            if not match and not conflict and not has_layout and slots and isinstance(text, str):
+                for _, _, prior, previous in receipts:
+                    if prior != slots or len(previous) != len(slots):
+                        continue
+                    t = positions[previous[0]][0]
+                    if turn is not None and turn != t:
+                        continue
+                    originals = [next((j for k, j in versions.get(uid, ()) if k == t), None) for uid in slots]
+                    if None in originals:
+                        continue
+                    rows_at = [turns[t][j] for j in originals]
+                    if not all(group == [uid] and isinstance(raw, str)
+                               for (_, raw, group, _), uid in zip(rows_at, slots)):
+                        continue
+                    if "\n\n".join(item[1] for item in rows_at) != text:
+                        continue
+                    refs = [by_position[t, j] for j in originals]
+                    pending.append((text, slots, refs))
+                    parts.extend((item[0], index, user, False) for item in rows_at)
+                    turn, offset, certified = t, originals[-1] + 1, t
+                    break
+                if refs:
+                    continue
+            if conflict:
+                fresh_turn = True
+                refs.append(-len(parts)-1)
+                parts.append((self._tight_row_key(user), index, user, True))
+                pending.append((text, slots, refs))
+                continue
+            if isinstance(text, str) and (has_layout or len(slots) > 1 or match or "\n\n" in text):
+                pending.append((text, slots, refs))
             # Collapse only a previously committed group; a subsequent
             # append with a live layout must still split every new turn.
             grouped = []
@@ -508,13 +590,26 @@ class MainTightMixin:
                         continue
                 grouped.append(pieces[pos])
                 pos += 1
-            for piece in grouped:
+            # Certify each committed prefix too. If a writer stops mid-batch,
+            # already matched anonymous constituents belong to that prefix.
+            prefix_count = len(slots) - len(pieces)
+            for number, piece in enumerate(grouped):
+                if has_layout and number and refs:
+                    pending.append(("\n\n".join(p["content"] for p in layout[:prefix_count]),
+                                    slots[:prefix_count], refs.copy()))
+                prefix_count += max(1, len(self._turn_ids(piece)))
                 ids = self._turn_ids(piece)
                 start = len(parts)
                 text = piece.get("content")
                 key = self._tight_row_key(piece)
                 if ids and ids[0] in owners and piece.get("message_uid"):
                     turn, offset = owners[ids[0]]
+                    for t, j in reversed(versions[ids[0]]):
+                        raw = turns[t][j][1]
+                        if t == turn and (raw == text or (not has_layout and isinstance(text, str)
+                                                          and raw and text.startswith(raw + "\n\n"))):
+                            offset = j
+                            break
                 elif turn is None:
                     turn, offset = len(turns), 0
                     # Anonymous replay: prefer the longest *complete* stored
@@ -563,6 +658,7 @@ class MainTightMixin:
                     # consume their literal prefix, one occurrence at a time.
                     if exact and ids and known and ids != known:
                         break
+                    refs.append(by_position[turn, offset])
                     parts.append((old_key, index, piece, False))
                     offset += 1
                     if exact:
@@ -576,16 +672,22 @@ class MainTightMixin:
                     piece = self._user_piece(piece, text, ids)
                     key = self._tight_row_key(piece)
                 if piece is not None:
+                    if has_layout and ids and ids[0] in owners:
+                        # An edited constituent still occupies its old slot.
+                        offset += 1
                     if ids and ids[0] in owners and len(parts) > start:
                         # Conflict in the middle of a known prefix: keep the
                         # opaque input intact and bind its identities together.
+                        del refs[-(len(parts)-start):]
                         del parts[start:]
                         piece, key = user, self._tight_row_key(user)
+                    refs.append(-len(parts)-1)
                     parts.append((key, index, piece, True))
         keys = [key for key, _, _, _ in parts]
         live_end, stored_end, size = self._tight_replay_run(keys, stored)
         earlier = Counter(stored[:stored_end - size])
         kept = []
+        batch = {}
         for number, (key, index, row, fresh) in enumerate(parts):
             if fresh is None:
                 if number < live_end - size and earlier[key] > 0:
@@ -595,6 +697,11 @@ class MainTightMixin:
                     continue
             if fresh is not False:
                 kept.append((index, row))
+                batch[-number-1] = -len(kept)
+        if plans is not None:
+            for text, slots, refs in pending:
+                plans.append((hashlib.sha256(text.encode()).hexdigest(), len(text), slots,
+                              [batch[v] if v < 0 else v for v in refs]))
         self._last_ingest_reconciliation = {
             "action": "matched tightened context",
             "reason": "replayed tightened context" if size else "tightened context without stored tail",

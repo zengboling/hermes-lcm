@@ -426,8 +426,18 @@ def _user_table_names(conn: sqlite3.Connection) -> set[str]:
     }
 
 
+MERGE_SCHEMA = """CREATE TABLE IF NOT EXISTS merge_receipts (
+    turn_id INTEGER NOT NULL, digest TEXT NOT NULL, size INTEGER NOT NULL,
+    slots TEXT NOT NULL, refs TEXT NOT NULL,
+    PRIMARY KEY(turn_id, digest, slots, refs)
+)"""
+
+
 def compatible_turn_ids(conn: sqlite3.Connection) -> bool:
     """Missing is a legacy database. Existing receipts require insertion order."""
+    schema = conn.execute("SELECT sql FROM sqlite_master WHERE name='merge_receipts' COLLATE NOCASE").fetchone()
+    if schema and schema[0] != MERGE_SCHEMA.replace(" IF NOT EXISTS", ""):
+        return False
     shape = [(row[1], row[2], row[3], row[5]) for row in conn.execute(
         "PRAGMA table_xinfo(user_turn_ids)"
     )]
@@ -496,14 +506,14 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
         allowed.update(get_fts_shadow_table_names(fts))
     # Optional identity receipts do not change the core version. Do not
     # whitelist a family prefix or permit unknown future columns.
-    if "user_turn_ids" in tables:
+    if {"user_turn_ids", "merge_receipts"} & tables:
         try:
             compatible = compatible_turn_ids(conn)
         except sqlite3.DatabaseError:
             return VERSION_MISMATCH_GENUINELY_NEWER
         if not compatible:
             return VERSION_MISMATCH_GENUINELY_NEWER
-        allowed.add("user_turn_ids")
+        allowed.update(("user_turn_ids", "merge_receipts"))
     for table in tables:
         if table in allowed:
             continue

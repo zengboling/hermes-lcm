@@ -965,3 +965,119 @@ def test_layout_conflict_survives_reload(make, monkeypatch, mode, partial):
         engine, live = reopen(make, live)
         if i:
             live[-2].pop("_merged_turn_spans", None)
+
+@pytest.mark.parametrize('case', ['a', 'b', 'c', 'd', 'partial', 'lock', 'fill', 'replace', 'swap'])
+def test_merge_receipt(make, monkeypatch, case):
+    import sqlite3
+    repair = pytest.importorskip('session_rules.turns').repair_message_sequence
+    e = make()
+    source = stopped_turn(False)
+    source[0]['content'] = 'continue'
+    if case in ('a', 'partial', 'lock', 'replace'):
+        source[-1].pop('message_uid')
+    if case == 'fill':
+        source[0].pop('message_uid')
+    live = tighten(e, source)
+    e.ingest(live)
+    assert len(stored(e)) == 6
+    changed = 'continue\n\nX' if case != 'd' else 'continue\n\nY\n\nZ'
+    if case == 'b':
+        live.insert(-1, user('INSERT', 'new'))
+    else:
+        live[-2]['content'] = changed
+        live.append(user('continue', 'u3'))
+    repair(object(), live)
+    assert len(live[-1]['_merged_turn_spans']) == 3
+    live.append(dict(role='assistant', content='Okay'))
+    if case == 'partial':
+        app = e._store._append_protected_batch
+
+        def partial(s, rows, est, **kw):
+            app(s, rows[:1], est[:1], **kw)
+            raise OSError('stop')
+
+        with monkeypatch.context() as mp:
+            mp.setattr(e._store, '_append_protected_batch', partial)
+            e.ingest(live)
+            assert 'stop' in e._last_ingest_error
+    if case == 'lock':
+        e._store._conn.execute('pragma busy_timeout=5')
+        lock = sqlite3.connect(e._store.db_path)
+        lock.execute('begin immediate')
+        e.ingest(live)
+        lock.close()
+        assert 'locked' in e._last_ingest_error
+    e.ingest(live)
+    assert [m['content'] for m in stored(e)[6:]] == (
+        ['INSERT', 'Okay'] if case == 'b' else [changed, 'continue', 'Okay'])
+    merged = live[-2]
+    merged.pop('_merged_turn_spans')
+    if case == 'fill':
+        merged['message_uid'] = 'filled'
+    if case in ('replace', 'swap'):
+        merged['message_uid'] = 'replacement'
+        if case == 'replace':
+            merged.pop('_absorbed_message_uids', None)
+        e = make()
+        e.ingest(live)
+        assert [m['content'] for m in stored(e)[9:]] in ([merged['content']], [merged['content'], 'Okay'])
+    if case == 'c':
+        merged['content'] = '\n\n'.join(['continue'] * 3)
+        e = make()
+        e.ingest(live)
+        assert len(stored(e)) <= 10
+    for phase in range(2):
+        before = stored(e)
+        for _ in range(12):
+            e = make()
+            e.ingest(live)
+            assert not e._last_ingest_error
+            assert stored(e) == before
+        if phase == 0:
+            live.extend([user('continue', 'again'), user('Next', 'next')])
+            repair(object(), live)
+            live.append(dict(role='assistant', content='Done'))
+            e.ingest(live)
+            assert [m['content'] for m in stored(e)[len(before):]] == ['continue', 'Next', 'Done']
+            live[-2].pop('_merged_turn_spans')
+
+
+def test_receipt_atomic_and_invalidated(engine):
+    import sqlite3
+    store = engine._store
+    conn = store._conn
+    conn.execute("CREATE TEMP TRIGGER fail_merge BEFORE INSERT ON merge_receipts "
+                 "BEGIN SELECT RAISE(ABORT, 'merge error'); END")
+    plan = [('test', 4, ['u', None], [-1, -2])]
+    rows = [user('x', 'u'), {'role': 'user', 'content': 'y'}]
+    with pytest.raises(sqlite3.IntegrityError, match='merge error'):
+        store._append_protected_batch(SID, rows, receipts=plan)
+    assert not stored(engine)
+    conn.execute('DROP TRIGGER fail_merge')
+    for sql in ('UPDATE messages SET session_id="other" WHERE store_id=?',
+                'DELETE FROM messages WHERE store_id=?'):
+        ids = store._append_protected_batch(SID, rows, receipts=plan)
+        assert list(store.merge_receipts(ids)) == [('test', 4, ['u', None], ids)]
+        conn.execute(sql, [ids[-1]])
+        assert not list(store.merge_receipts(ids))
+
+
+def test_receipt_prefix_append(make):
+    repair = pytest.importorskip('session_rules.turns').repair_message_sequence
+    e = make()
+    source = stopped_turn(False)
+    source[-1].pop('message_uid')
+    live = tighten(e, source)
+    e.ingest(live)
+    live[-2]['content'] = 'edited'
+    live.append(user('third', 'u3'))
+    repair(object(), live)
+    e.ingest(live)
+    live[-1].pop('_merged_turn_spans')
+    live.append(user('more\n\ntext', 'u4'))
+    repair(None, live)
+    live.append(dict(role='assistant', content='Done'))
+    for _ in range(3):
+        e = make()
+        e.ingest(live)
+        assert [m['content'] for m in stored(e)[6:]] == ['edited', 'third', 'more\n\ntext', 'Done']

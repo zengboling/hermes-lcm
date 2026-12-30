@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
+    MERGE_SCHEMA,
     compatible_turn_ids,
     configure_connection,
     ensure_external_content_fts,
@@ -369,8 +370,9 @@ class MessageStore:
         refuse_schema_version_too_new(self._conn)
         if not compatible_turn_ids(self._conn):
             self._conn.close()
-            raise RuntimeError("Incompatible user_turn_ids schema; refusing to open message store")
+            raise RuntimeError("Incompatible user_turn_ids or merge_receipts schema; refusing to open message store")
         configure_connection(self._conn)
+        self._conn.execute(MERGE_SCHEMA)
         if not self._is_memory_database:
             _restrict_existing_sqlite_artifacts(self.db_path)
         self._conn.executescript("""
@@ -403,6 +405,11 @@ class MessageStore:
                 tight INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (store_id, uid)
             );
+            CREATE TRIGGER IF NOT EXISTS merge_delete AFTER DELETE ON messages WHEN OLD.role='user'
+            BEGIN DELETE FROM merge_receipts WHERE OLD.store_id IN (SELECT value FROM json_each(refs)); END;
+            CREATE TRIGGER IF NOT EXISTS merge_move AFTER UPDATE OF session_id, conversation_id, role, content, store_id
+            ON messages WHEN OLD.role='user'
+            BEGIN DELETE FROM merge_receipts WHERE OLD.store_id IN (SELECT value FROM json_each(refs)); END;
             CREATE TRIGGER IF NOT EXISTS user_turn_ids_delete AFTER DELETE ON messages
             BEGIN DELETE FROM user_turn_ids WHERE store_id = OLD.store_id; END;
             CREATE TABLE IF NOT EXISTS metadata (
@@ -574,7 +581,7 @@ class MessageStore:
                                 messages: List[Dict[str, Any]],
                                 token_estimates: List[int] | None = None,
                                 source: str = "",
-                                conversation_id: str = "") -> List[int]:
+                                conversation_id: str = "", *, receipts=()) -> List[int]:
         """Persist messages that already passed ingest protection.
 
         This is an internal fast path for callers that need the protected form
@@ -626,7 +633,30 @@ class MessageStore:
                             u for u in uids if isinstance(u, str) and u.strip()
                         )] or [(cur.lastrowid, "", 0)],
                     )
+            # Negative references are 1-based batch positions. A sliced
+            # (partially committed) batch cannot certify its unwritten tail.
+            for digest, size, slots, refs in receipts:
+                if not refs or min(refs) < -len(ids):
+                    continue
+                resolved = [ids[-v-1] if v < 0 else v for v in refs]
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO merge_receipts VALUES (?, ?, ?, ?, ?)",
+                    (resolved[0], digest, size, json.dumps(slots), json.dumps(resolved)),
+                )
         return ids
+
+    def merge_receipts(self, positions):
+        # Turn anchors and all constituent rows must belong to this lineage.
+        anchors = list(positions)
+        for i in range(0, len(anchors), 500):
+            batch = anchors[i:i+500]
+            marks = ",".join("?" for _ in batch)
+            for digest, size, slots, refs in self._conn.execute(
+                f"SELECT digest,size,slots,refs FROM merge_receipts WHERE turn_id IN ({marks})", batch
+            ):
+                refs = json.loads(refs)
+                if refs and all(v in positions for v in refs):
+                    yield digest, size, json.loads(slots), refs
 
     def has_tight_uid(self, session_id: str, uid: str) -> bool:
         return self._conn.execute(

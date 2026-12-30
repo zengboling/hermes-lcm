@@ -5534,6 +5534,12 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             return self._ingest_delegate_child(messages, _on_close_accounted)
         self._realign_child_cursor(messages)
         merged_boundary = self._realign_tight_cursor(messages)
+        if self._main_cursor_anchor is not None and any(
+            msg.get("role") == "user" and (msg.get("_merged_turn_spans") or msg.get("_absorbed_message_uids"))
+            for msg in messages[self._ingest_cursor:]
+        ):
+            self._ingest_cursor = 0
+            merged_boundary = True
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else cursor
@@ -5899,13 +5905,17 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
             return self._remember_active_replay_messages(messages, active_replay_messages)
 
+        receipts = []
         if replay_dedupe_armed or tight_replay:
             drop_stored = self._drop_stored_tight_rows if tight_replay else self._drop_already_stored_replay_rows
             messages_to_store_with_index = drop_stored(
                 messages_to_store_with_index,
                 original_by_index=messages,
+                **({"plans": receipts} if tight_replay else {}),
             )
             if not messages_to_store_with_index:
+                if receipts:
+                    self._store._append_protected_batch(self._session_id, [], receipts=receipts)
                 self._ingest_cursor = n
                 self._anchor_child_cursor(messages)
                 if tight_replay:
@@ -5973,6 +5983,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             store_ids = store._append_protected_batch(
                 session_id, protected_messages, estimates,
                 source=self._session_platform, conversation_id=conversation_id,
+                **({"receipts": receipts} if receipts else {}),
             )
         except Exception:
             if tight_replay or self._main_cursor_anchor is not None:

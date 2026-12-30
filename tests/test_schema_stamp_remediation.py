@@ -759,3 +759,15 @@ def test_optional_turn_ids_require_rowid(tmp_path):
 
     with pytest.raises(RuntimeError, match="user_turn_ids"):
         MessageStore(path)
+
+def test_reject_unknown_receipt_schema(tmp_path):
+    path = tmp_path / "lcm.db"
+    _build_v5_db(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute("ALTER TABLE merge_receipts ADD COLUMN future TEXT")
+        assert classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_GENUINELY_NEWER
+    finally:
+        conn.close()
+    with pytest.raises(RuntimeError, match="merge_receipts"):
+        MessageStore(path)
