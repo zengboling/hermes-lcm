@@ -1081,3 +1081,82 @@ def test_receipt_prefix_append(make):
         e = make()
         e.ingest(live)
         assert [m['content'] for m in stored(e)[6:]] == ['edited', 'third', 'more\n\ntext', 'Done']
+
+@pytest.mark.parametrize('turns', [(2,), (3,), (2, 3)])
+@pytest.mark.parametrize('swap', ['first', 'last', 'all'])
+@pytest.mark.parametrize('fault', ['none', 'partial', 'lock'])
+def test_later_replacement(make, monkeypatch, turns, swap, fault):
+    import sqlite3
+    repair = pytest.importorskip('session_rules.turns').repair_message_sequence
+    e = make()
+    live = tighten(e, stopped_turn(False))
+    e.ingest(live)
+    live.append(user('continue', 'u3'))
+    repair(object(), live)
+    live.append(dict(role='assistant', content='Okay'))
+    e.ingest(live)
+    assert len(stored(e)) == 8
+    live[-2].pop('_merged_turn_spans')
+    messages = {}
+    for i in range(2, 5):
+        live.extend([user('a', f'a{i}'), user('b', f'b{i}')])
+        repair(object(), live)
+        messages[i] = live[-1]
+        live.append(dict(role='assistant', content=f'Next{i}'))
+        e.ingest(live)
+        messages[i].pop('_merged_turn_spans')
+        assert len(stored(e)) == 8 + 3 * (i - 1)
+    expected = []
+    for i in turns:
+        if swap != 'last':
+            messages[i]['message_uid'] = f'new{i}'
+        if swap != 'first':
+            messages[i]['_absorbed_message_uids'] = [] if swap == 'all' else [f'end{i}']
+        expected.extend([('user', 'a\n\nb'), ('assistant', f'Next{i}')])
+    e = make()
+    if fault == 'partial':
+        append = e._store._append_protected_batch
+
+        def stop(sid, rows, estimates, **kw):
+            append(sid, rows[:1], estimates[:1], **kw)
+            raise OSError('interrupt')
+
+        with monkeypatch.context() as mp:
+            mp.setattr(e._store, '_append_protected_batch', stop)
+            e.ingest(live)
+            assert 'interrupt' in e._last_ingest_error
+    if fault == 'lock':
+        e._store._conn.execute('pragma busy_timeout=5')
+        lock = sqlite3.connect(e._store.db_path)
+        lock.execute('begin immediate')
+        e.ingest(live)
+        lock.close()
+        assert 'locked' in e._last_ingest_error
+    for resend in (False, True):
+        if resend:
+            live.extend([user('a\n\nb', 'resend'), dict(role='assistant', content='Again')])
+            expected.extend([('user', 'a\n\nb'), ('assistant', 'Again')])
+        for _ in range(13):
+            previous_error = e._last_ingest_error_time
+            e.ingest(live)
+            assert e._last_ingest_error_time == previous_error
+            assert [(m['role'], m['content']) for m in stored(e)[17:]] == expected
+            e = make()
+
+
+def test_opaque_edited_prefix(make):
+    repair = pytest.importorskip('session_rules.turns').repair_message_sequence
+    e = make()
+    src = stopped_turn(False)
+    src[0]['content'] = 'continue'
+    src[-1].pop('message_uid')
+    live = tighten(e, src)
+    e.ingest(live)
+    live[-2]['content'] = 'continue\n\nX'
+    live.append(user('continue', 'u3'))
+    repair(None, live)
+    live.append(dict(role='assistant', content='Okay'))
+    for _ in range(13):
+        e.ingest(live)
+        assert [m['content'] for m in stored(e)[6:]] == [live[-2]['content'], 'Okay']
+        e = make()

@@ -420,7 +420,10 @@ class MainTightMixin:
         if not known or not isinstance(text, str):
             return None, False
         for digest, size, prior, refs in receipts:
-            if turn is not None and positions[refs[0]][0] != turn:
+            # Replacements are appended after the original reply. Physical
+            # order constrains anonymous gaps, not an ordered UID witness.
+            same_turn = turn is None or positions[refs[0]][0] == turn
+            if not same_turn and (None in prior or None in slots):
                 continue
             exact = size == len(text)
             if conflict and not exact:
@@ -446,7 +449,7 @@ class MainTightMixin:
                 return (size, filled, refs), False
             if not layout and exact and known == old:
                 return (size, prior, refs), False
-            conflict |= exact
+            conflict |= exact and (same_turn or not set(known).isdisjoint(old))
         return None, conflict
 
     def _drop_stored_tight_rows(
@@ -495,7 +498,7 @@ class MainTightMixin:
         # Each part is either a known row, a fresh user piece, or a non-user
         # still subject to the ordinary tail check.
         parts = []
-        turn = offset = certified = None
+        logical = turn = offset = certified = None
         fresh_turn = False
         for index, row in rows:
             if row.get("role") != "user":
@@ -506,8 +509,9 @@ class MainTightMixin:
                 if _is_delivered_reply(row):
                     certified = None
                     fresh_turn = False
-                if turn is not None and _is_delivered_reply(row):
-                    turn, offset = turn + 1, 0
+                    if turn is not None:
+                        logical = (logical if logical is not None else turn) + 1
+                        turn, offset = logical, 0
                 continue
             original = original_by_index[index]
             user = dict(row)
@@ -529,6 +533,8 @@ class MainTightMixin:
                 turn, offset = t, j + 1
                 certified = turn
                 if size == len(text):
+                    # A sliced commit may have certified only the user row.
+                    fresh_turn = certified not in replies
                     if prefix == slots and not any(r == refs and u == slots and size == length
                                                    for _, length, u, r in receipts):
                         pending.append((text, slots, refs))
@@ -675,7 +681,13 @@ class MainTightMixin:
                     if has_layout and ids and ids[0] in owners:
                         # An edited constituent still occupies its old slot.
                         offset += 1
-                    if ids and ids[0] in owners and len(parts) > start:
+                    # A mismatch at an anonymous slot also invalidates the
+                    # entire tentative split: the preceding paragraph may
+                    # be part of an edited message rather than a boundary.
+                    if len(parts) > start and ((ids and ids[0] in owners) or (
+                        offset < len(candidates) and not candidates[offset][2]
+                        and candidates[offset][3] and ids
+                    )):
                         # Conflict in the middle of a known prefix: keep the
                         # opaque input intact and bind its identities together.
                         del refs[-(len(parts)-start):]
