@@ -426,6 +426,22 @@ def _user_table_names(conn: sqlite3.Connection) -> set[str]:
     }
 
 
+def compatible_turn_ids(conn: sqlite3.Connection) -> bool:
+    """Missing is a legacy database. Existing receipts require insertion order."""
+    shape = [(row[1], row[2], row[3], row[5]) for row in conn.execute(
+        "PRAGMA table_xinfo(user_turn_ids)"
+    )]
+    if not shape:
+        return True
+    if shape != [("store_id", "INTEGER", 1, 1), ("uid", "TEXT", 1, 2), ("tight", "INTEGER", 1, 0)]:
+        return False
+    try:
+        conn.execute("SELECT rowid FROM user_turn_ids LIMIT 0")
+    except sqlite3.DatabaseError:
+        return False
+    return True
+
+
 def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     """Classify a DB whose stored ``schema_version`` exceeds ``SCHEMA_VERSION``.
 
@@ -482,14 +498,10 @@ def classify_version_mismatch(conn: sqlite3.Connection) -> str:
     # whitelist a family prefix or permit unknown future columns.
     if "user_turn_ids" in tables:
         try:
-            # Receipt order is insertion order, not lexical UID order.
-            conn.execute("SELECT rowid FROM user_turn_ids LIMIT 0")
-            shape = [(row[1], row[2], row[3], row[5]) for row in conn.execute(
-                "PRAGMA table_xinfo(user_turn_ids)"
-            )]
+            compatible = compatible_turn_ids(conn)
         except sqlite3.DatabaseError:
             return VERSION_MISMATCH_GENUINELY_NEWER
-        if shape != [("store_id", "INTEGER", 1, 1), ("uid", "TEXT", 1, 2), ("tight", "INTEGER", 1, 0)]:
+        if not compatible:
             return VERSION_MISMATCH_GENUINELY_NEWER
         allowed.add("user_turn_ids")
     for table in tables:

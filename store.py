@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional
 from .db_bootstrap import (
     ExternalContentFtsSpec,
     add_column_if_missing,
+    compatible_turn_ids,
     configure_connection,
     ensure_external_content_fts,
     is_migration_step_complete,
@@ -366,6 +367,9 @@ class MessageStore:
     def _init_db(self):
         self._conn = sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False)
         refuse_schema_version_too_new(self._conn)
+        if not compatible_turn_ids(self._conn):
+            self._conn.close()
+            raise RuntimeError("Incompatible user_turn_ids schema; refusing to open message store")
         configure_connection(self._conn)
         if not self._is_memory_database:
             _restrict_existing_sqlite_artifacts(self.db_path)

@@ -756,3 +756,6 @@ def test_optional_turn_ids_require_rowid(tmp_path):
         assert classify_version_mismatch(conn) == db_bootstrap.VERSION_MISMATCH_GENUINELY_NEWER
     finally:
         conn.close()
+
+    with pytest.raises(RuntimeError, match="user_turn_ids"):
+        MessageStore(path)
