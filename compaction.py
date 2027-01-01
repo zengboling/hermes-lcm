@@ -51,13 +51,39 @@ class CompactionMixin:
         if callable(maybe_reclassify):
             maybe_reclassify()
 
-    def should_compress(self, prompt_tokens: int = None) -> bool:
+    def should_compress(
+        self,
+        prompt_tokens: int = None,
+        *,
+        ignore_cooldown: bool = False,
+    ) -> bool:
         self._refresh_config()
-        return self._should_compress(prompt_tokens)
+        return self._should_compress(prompt_tokens, ignore_cooldown=ignore_cooldown)
 
-    def _should_compress(self, prompt_tokens: int = None) -> bool:
+    def should_compress_info(
+        self,
+        prompt_tokens: int = None,
+        *,
+        ignore_cooldown: bool = False,
+    ) -> tuple[bool, Optional[str]]:
+        self._refresh_config()
+        if self._should_compress(prompt_tokens, ignore_cooldown=ignore_cooldown):
+            return True, None
+        if not ignore_cooldown and self._compression_failure_cooldown_active():
+            if self._should_compress(prompt_tokens, ignore_cooldown=True):
+                return False, self._compression_block_reason(ignore_cooldown=False) or "cooldown:0"
+        return False, None
+
+    def _should_compress(
+        self,
+        prompt_tokens: int = None,
+        *,
+        ignore_cooldown: bool = False,
+    ) -> bool:
         if self._bypasses_lcm_context_management():
-            if self._compression_boundary_cooldown_active():
+            if self._compression_boundary_cooldown_active() or (
+                not ignore_cooldown and self._compression_failure_cooldown_active()
+            ):
                 return False
             if prompt_tokens is not None:
                 tokens = prompt_tokens
@@ -75,7 +101,9 @@ class CompactionMixin:
             if self.threshold_tokens <= 0:
                 return False
             return tokens >= self.threshold_tokens
-        if self._compression_boundary_cooldown_active():
+        if self._compression_boundary_cooldown_active() or (
+            not ignore_cooldown and self._compression_failure_cooldown_active()
+        ):
             return False
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
         if prompt_tokens is not None and self._owns_delegate_child():
@@ -96,6 +124,7 @@ class CompactionMixin:
             if (
                 not self._owns_delegate_child()
                 or self._compression_boundary_cooldown_active()
+                or self._compression_failure_cooldown_active()
                 or self.threshold_tokens <= 0
                 or count_messages_tokens(messages) < self.threshold_tokens
             ):
@@ -110,7 +139,10 @@ class CompactionMixin:
         if self._bypasses_lcm_context_management():
             self._remember_lcm_bypass_message_prefix(self._bypass_lcm_session_id(), messages)
             rough = count_messages_tokens(messages)
-            if self._compression_boundary_cooldown_active():
+            if (
+                self._compression_boundary_cooldown_active()
+                or self._compression_failure_cooldown_active()
+            ):
                 return False
             if self._should_force_overflow_recovery(observed_tokens=rough, messages=messages):
                 return True
@@ -177,13 +209,19 @@ class CompactionMixin:
             below_threshold = (
                 self.threshold_tokens <= 0 or rough < self.threshold_tokens
             )
+            failure_cooldown = self._compression_failure_cooldown_active()
             if cleanup_requested:
-                if not force_overflow_requested and (
-                    below_threshold
-                    or self._compression_boundary_cooldown_active()
+                if failure_cooldown or (
+                    not force_overflow_requested
+                    and (
+                        below_threshold
+                        or self._compression_boundary_cooldown_active()
+                    )
                 ):
                     self._preflight_cleanup_only_no_summary = True
                 return self._mark_preflight_compression_requested()
+            if failure_cooldown:
+                return False
             if force_overflow_requested:
                 return self._mark_preflight_compression_requested()
             # A boundary skip cools down summary-producing leaf/condensation
@@ -243,7 +281,10 @@ class CompactionMixin:
             if self._should_run_deferred_maintenance(replay_messages, observed_tokens=replay_rough):
                 return self._mark_preflight_compression_requested()
             return False
-        if self._compression_boundary_cooldown_active():
+        if (
+            self._compression_boundary_cooldown_active()
+            or self._compression_failure_cooldown_active()
+        ):
             return False
         if self._should_force_overflow_recovery(observed_tokens=rough):
             return self._mark_preflight_compression_requested()
@@ -439,6 +480,10 @@ class CompactionMixin:
         self._last_compression_made_progress = False
         self._begin_compaction_config()
         try:
+            if force:
+                # Manual /compress clears any summary/timeout cooldown unless
+                # this attempt is already cancelled or superseded.
+                self._clear_compression_failure_cooldown()
             self._compress_boundary_marker = None
             run = self._compress_delegate_child if self._owns_delegate_child() else self._compress_main
             result = run(
@@ -615,6 +660,7 @@ class CompactionMixin:
         anchor_source_messages = list(working_messages)
         pressure_messages = messages if len(messages) == len(working_messages) else working_messages
         leaf_compacted_this_turn = False
+        llm_summary_succeeded = False
         dropped_replayed_scaffold_messages = False
         leaf_passes = 0
         estimated_active_tokens = (
@@ -963,6 +1009,8 @@ class CompactionMixin:
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
             self._last_compacted_store_id = max(consumed_store_ids) if consumed_store_ids else 0
             self._persist_frontier_marker()
+            if _level in (1, 2):
+                llm_summary_succeeded = True
 
             pressure_remaining_messages = pressure_messages[leading_anchor_count + selected_raw_len:]
             working_messages = working_messages[:leading_anchor_count] + remaining_messages
@@ -1141,6 +1189,8 @@ class CompactionMixin:
         )
         self._last_compression_status = "compacted"
         self._last_compression_noop_reason = ""
+        if llm_summary_succeeded:
+            self._clear_compression_failure_cooldown()
         if recovery_assembly_cap is None:
             self._last_overflow_recovery_failed = False
         else:

@@ -132,6 +132,7 @@ from .placeholder_ledger import PlaceholderLedgerMixin
 from .reconcile import ReconcileMixin, _PRESERVED_OBJECTIVE_CONTEXT_PREFIX
 from .compaction import CompactionMixin, compress_boundary_fingerprint
 from .reset_state import ResetStateMixin
+from .timeout_cooldown import TimeoutCooldownMixin
 from .bypass import BypassMixin
 from .child_pending import ChildPendingMixin
 from .child_session import CHILD_CONTINUE_NUDGE, DelegateChildMixin
@@ -621,7 +622,7 @@ def _normalize_total_compactions(value: Any) -> int:
     return value
 
 
-class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPendingMixin, CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
+class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPendingMixin, CompactionMixin, ResetStateMixin, TimeoutCooldownMixin, ReconcileMixin, AuxiliarySessionMixin, PlaceholderLedgerMixin, BypassMixin, ContextEngine):
     """Lossless Context Management engine.
 
     Automatic LCM compaction is routine background maintenance. Hosts that
@@ -853,6 +854,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         # Cooldown timestamp to prevent compression cascade after boundary skip.
         # Set when skip-carry-over path is taken in _continue_compression_boundary.
         self._last_boundary_skip_time: float = 0
+        self._init_timeout_cooldown_state()
         # One-shot handoff from preflight: adopt an already-durable replay
         # cleanup without running summary work (below the compaction threshold,
         # or during a boundary cooldown).
@@ -1116,6 +1118,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
         self._host_fallback_import_warning_logged = False
         self._clear_thread_context_stateless()
         self._reset_session_scoped_runtime_state()
+        self._reset_timeout_cooldown_state(clear_store_binding=True)
 
     def _rebind_storage_for_home(self, hermes_home: str = "") -> bool:
         """Switch SQLite-backed state when a reused engine serves another profile.
@@ -3021,6 +3024,11 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             self._last_active_replay_messages = []
             self._clear_foreground_rebind_candidate_if_bound_session_confirmed()
             self._register_active_engine_binding()
+            self._sync_cooldown_session_binding(
+                session_id,
+                kwargs,
+                same_binding_in_place_boundary=True,
+            )
             try:
                 session_count = self._store.get_session_count(session_id)
             except Exception:
@@ -3308,6 +3316,7 @@ class LCMEngine(ConfigReloadMixin, MainTightMixin, DelegateChildMixin, ChildPend
             self._last_overflow_recovery_failed = False
             self._last_condensation_suppressed_reason = ""
         self._apply_session_start_metadata(session_id, kwargs)
+        self._sync_cooldown_session_binding(session_id, kwargs)
         if self._owns_delegate_child():
             self._bind_delegate_child(session_id)
         else:

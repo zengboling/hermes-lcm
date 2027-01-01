@@ -39,6 +39,9 @@ class ResetStateMixin:
         self._last_boundary_skip_time = 0
         self._compaction_telemetry_counter_rebaseline_pending = True
         self._compaction_telemetry_turn_reset_pending = False
+        reset_cooldown = getattr(self, "_reset_timeout_cooldown_state", None)
+        if callable(reset_cooldown):
+            reset_cooldown()
 
     def _reset_compaction_progress(self) -> None:
         """Reset process-local compaction markers for a fresh/unproven session."""
